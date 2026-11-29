@@ -24,6 +24,7 @@ import uuid
 import cloudpickle
 
 from .mesh_node import MeshNode
+from .router import select_best_node
 
 MAX_PAYLOAD = 10 * 1024 * 1024  # 10 MB safety cap
 MAX_HEADER = 64 * 1024
@@ -86,6 +87,8 @@ class TaskNode(MeshNode):
         self._server = None
         self._writers = set()
         self.tasks_executed = 0
+        self.task_states = {}
+        self.tasks = self.task_states
 
     async def start(self):
         if self._server is not None:
@@ -177,16 +180,68 @@ class TaskNode(MeshNode):
             self._writers.discard(writer)
 
     # ---------- sending side ----------
+    def submit_task(self, func, *args, **kwargs):
+        """Submit func(*args, **kwargs) and return an awaitable task result."""
+        task_id = uuid.uuid4().hex
+        self.task_states[task_id] = "pending"
+        task = asyncio.create_task(self._execute_task(task_id, func, args, kwargs))
+        task.task_id = task_id
+        return task
+
+    async def _execute_task(self, task_id, func, args, kwargs):
+        self.task_states[task_id] = "running"
+        peer_id = select_best_node(self.gossip)
+        peer = self.peer_table.peers.get(peer_id) if peer_id is not None else None
+        if peer is None and peer_id is not None:
+            peer = self.peers.get(peer_id)
+
+        try:
+            if peer is not None:
+                payload, digest = serialize_task(func, *args, **kwargs)
+                host, port = peer
+                result = await self._submit_raw(
+                    host,
+                    port,
+                    payload,
+                    digest,
+                    timeout=30.0,
+                    task_id=task_id,
+                )
+            else:
+                loop = asyncio.get_running_loop()
+                if inspect.iscoroutinefunction(func):
+                    result = await func(*args, **kwargs)
+                else:
+                    result = await loop.run_in_executor(
+                        None,
+                        lambda: func(*args, **kwargs),
+                    )
+                    if inspect.isawaitable(result):
+                        result = await result
+            self.task_states[task_id] = "done"
+            return result
+        except Exception:
+            self.task_states[task_id] = "failed"
+            raise
+
     async def submit(self, host, port, func, *args, timeout=30.0, **kwargs):
         """Run func(*args, **kwargs) on the peer at (host, port); return its result."""
         payload, digest = serialize_task(func, *args, **kwargs)
         return await self._submit_raw(host, port, payload, digest, timeout)
 
-    async def _submit_raw(self, host, port, payload, digest, timeout=30.0):
+    async def _submit_raw(
+        self,
+        host,
+        port,
+        payload,
+        digest,
+        timeout=30.0,
+        task_id=None,
+    ):
         async def _go():
             reader, writer = await asyncio.open_connection(host, port)
             try:
-                header = {"type": "TASK", "task_id": uuid.uuid4().hex,
+                header = {"type": "TASK", "task_id": task_id or uuid.uuid4().hex,
                           "node_id": self.node_id}
                 raw = json.dumps(dict(header, size=len(payload), sha256=digest)).encode()
                 writer.write(struct.pack(">I", len(raw)) + raw + payload)

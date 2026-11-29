@@ -2,6 +2,7 @@
 
 import asyncio
 import socket
+import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -285,6 +286,56 @@ class TestRouter(unittest.TestCase):
 
 
 class TestRemoteExecution(unittest.TestCase):
+    def test_submit_task_local_fallback(self):
+        async def main():
+            async with TaskNode(gossip_interval=3600) as node:
+                result = await node.submit_task(lambda a, b: a + b, 20, 22)
+                self.assertEqual(result, 42)
+                self.assertEqual(set(node.task_states.values()), {"done"})
+        run(main())
+
+    def test_submit_task_tracks_pending_running_done_and_failed(self):
+        async def main():
+            async with TaskNode(gossip_interval=3600) as node:
+                task = node.submit_task(lambda x: x * 2, 21)
+                task_id = task.task_id
+                self.assertEqual(node.task_states[task_id], "pending")
+                await asyncio.sleep(0)
+                self.assertEqual(node.task_states[task_id], "running")
+                self.assertEqual(await task, 42)
+                self.assertEqual(node.task_states[task_id], "done")
+
+                failed = node.submit_task(lambda: 1 / 0)
+                failed_id = failed.task_id
+                with self.assertRaises(ZeroDivisionError):
+                    await failed
+                self.assertEqual(node.task_states[failed_id], "failed")
+        run(main())
+
+    def test_submit_task_runs_successfully_on_selected_remote_peer(self):
+        async def main():
+            async with TaskNode(gossip_interval=3600) as server:
+                async with TaskNode(gossip_interval=3600) as client:
+                    client.peer_table.insert(
+                        server.node_id,
+                        "127.0.0.1",
+                        server.port,
+                    )
+                    client.gossip.records[server.node_id] = ResourceRecord(
+                        server.node_id,
+                        10.0,
+                        20.0,
+                        time.time(),
+                        1,
+                        "remote-task-test",
+                    )
+                    task = client.submit_task(lambda a, b: a * b, 6, 7)
+                    task_id = task.task_id
+                    self.assertEqual(await task, 42)
+                    self.assertEqual(client.task_states[task_id], "done")
+                    self.assertEqual(server.tasks_executed, 1)
+        run(main())
+
     def test_fixed_port_start_failure_closes_udp_transport(self):
         async def main():
             blocker = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
