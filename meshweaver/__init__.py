@@ -1,7 +1,7 @@
 """MeshWeaver - zero-central-server P2P async task broker."""
 
 from .mesh_node import MeshNode
-from .task_node import TaskNode, RemoteTaskError, IntegrityError
+from .task_node import TaskNode, RemoteTaskError, TaskRetryError, IntegrityError
 from .dht import (
     PeerTable,
     generate_node_id as generate_dht_node_id,
@@ -14,6 +14,7 @@ __all__ = [
     "MeshNode",
     "TaskNode",
     "RemoteTaskError",
+    "TaskRetryError",
     "IntegrityError",
     "PeerTable",
     "generate_dht_node_id",

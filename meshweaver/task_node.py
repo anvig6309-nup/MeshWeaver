@@ -38,6 +38,14 @@ class RemoteTaskError(Exception):
     """The task raised an exception on the remote node."""
 
 
+class TaskRetryError(Exception):
+    """A task could not be completed after retrying unavailable peers."""
+
+
+class _PeerUnavailable(Exception):
+    """The peer assigned to a task failed its heartbeat checks."""
+
+
 # ---------- serialization helpers ----------
 def sha256_hex(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
@@ -82,13 +90,35 @@ async def _read_frame(reader):
 class TaskNode(MeshNode):
     """A MeshNode that can also receive tasks and submit tasks to peers."""
 
-    def __init__(self, host="127.0.0.1", port=0, node_id=None, **kwargs):
+    def __init__(
+        self,
+        host="127.0.0.1",
+        port=0,
+        node_id=None,
+        heartbeat_interval=1.0,
+        max_missed_heartbeats=3,
+        max_task_retries=3,
+        **kwargs,
+    ):
         super().__init__(host, port, node_id, **kwargs)
+        if heartbeat_interval <= 0:
+            raise ValueError("heartbeat_interval must be positive")
+        if max_missed_heartbeats < 1:
+            raise ValueError("max_missed_heartbeats must be at least 1")
+        if max_task_retries < 0:
+            raise ValueError("max_task_retries cannot be negative")
+        self.heartbeat_interval = heartbeat_interval
+        self.max_missed_heartbeats = max_missed_heartbeats
+        self.max_task_retries = max_task_retries
         self._server = None
         self._writers = set()
+        self._handlers = set()
         self.tasks_executed = 0
         self.task_states = {}
         self.tasks = self.task_states
+        self._task_specs = {}
+        self._assigned_tasks = {}
+        self._heartbeat_failures = {}
 
     async def start(self):
         if self._server is not None:
@@ -99,6 +129,7 @@ class TaskNode(MeshNode):
                 self._server = await asyncio.start_server(
                     self._handle_client, self.host, self.port
                 )
+                self._start_heartbeat_monitor()
                 return self
             except OSError:
                 await super().stop()
@@ -111,6 +142,7 @@ class TaskNode(MeshNode):
                 self._server = await asyncio.start_server(
                     self._handle_client, self.host, self.port
                 )
+                self._start_heartbeat_monitor()
                 return self
             except OSError as exc:
                 last_exc = exc
@@ -119,10 +151,17 @@ class TaskNode(MeshNode):
         raise last_exc
 
     async def stop(self):
-        if self._server is not None:
-            self._server.close()
-            await self._server.wait_closed()
+        server = self._server
+        if server is not None:
+            server.close()
             self._server = None
+        handlers = list(self._handlers)
+        for handler in handlers:
+            handler.cancel()
+        if handlers:
+            await asyncio.gather(*handlers, return_exceptions=True)
+        if server is not None:
+            await server.wait_closed()
         writers = list(self._writers)
         for writer in writers:
             if not writer.is_closing():
@@ -141,8 +180,53 @@ class TaskNode(MeshNode):
         except (ConnectionError, asyncio.CancelledError):
             pass
 
+    def _start_heartbeat_monitor(self):
+        self._background_tasks.add(asyncio.create_task(self._heartbeat_loop()))
+
+    async def _heartbeat_loop(self):
+        try:
+            while True:
+                await asyncio.sleep(self.heartbeat_interval)
+                for peer_id in list(self._assigned_tasks):
+                    address = self.peer_table.peers.get(peer_id)
+                    if address is None:
+                        address = self.peers.get(peer_id)
+                    response = None
+                    if address is not None:
+                        try:
+                            response = await self.ping(
+                                address[0],
+                                address[1],
+                                timeout=self.peer_timeout,
+                            )
+                        except (OSError, ValueError):
+                            response = None
+                    if response is None:
+                        failures = self._heartbeat_failures.get(peer_id, 0) + 1
+                        self._heartbeat_failures[peer_id] = failures
+                        if failures >= self.max_missed_heartbeats:
+                            self._mark_peer_dead(peer_id)
+                    else:
+                        self._heartbeat_failures.pop(peer_id, None)
+                        self.peer_table.mark_success(peer_id)
+        except asyncio.CancelledError:
+            return
+
+    def _mark_peer_dead(self, peer_id):
+        self._heartbeat_failures.pop(peer_id, None)
+        self.peer_table.remove(peer_id)
+        self.peers.pop(peer_id, None)
+        self.gossip.records.pop(peer_id, None)
+        for task_id in self._assigned_tasks.get(peer_id, ()):
+            spec = self._task_specs.get(task_id)
+            if spec is not None:
+                self.task_states[task_id] = "failed"
+                spec["peer_dead"].set()
+
     # ---------- receiving side ----------
     async def _handle_client(self, reader, writer):
+        handler = asyncio.current_task()
+        self._handlers.add(handler)
         self._writers.add(writer)
         try:
             header, payload = await _read_frame(reader)
@@ -178,51 +262,151 @@ class TaskNode(MeshNode):
                 writer.close()
             await self._wait_for_writer(writer)
             self._writers.discard(writer)
+            self._handlers.discard(handler)
 
     # ---------- sending side ----------
     def submit_task(self, func, *args, **kwargs):
         """Submit func(*args, **kwargs) and return an awaitable task result."""
         task_id = uuid.uuid4().hex
         self.task_states[task_id] = "pending"
+        self._task_specs[task_id] = {
+            "func": func,
+            "args": args,
+            "kwargs": kwargs,
+            "peer_id": None,
+            "peer_dead": None,
+        }
         task = asyncio.create_task(self._execute_task(task_id, func, args, kwargs))
         task.task_id = task_id
         return task
 
     async def _execute_task(self, task_id, func, args, kwargs):
-        self.task_states[task_id] = "running"
-        peer_id = select_best_node(self.gossip)
-        peer = self.peer_table.peers.get(peer_id) if peer_id is not None else None
-        if peer is None and peer_id is not None:
-            peer = self.peers.get(peer_id)
-
         try:
-            if peer is not None:
-                payload, digest = serialize_task(func, *args, **kwargs)
-                host, port = peer
-                result = await self._submit_raw(
-                    host,
-                    port,
-                    payload,
-                    digest,
-                    timeout=30.0,
-                    task_id=task_id,
-                )
-            else:
-                loop = asyncio.get_running_loop()
-                if inspect.iscoroutinefunction(func):
-                    result = await func(*args, **kwargs)
-                else:
-                    result = await loop.run_in_executor(
-                        None,
-                        lambda: func(*args, **kwargs),
+            payload, digest = serialize_task(func, *args, **kwargs)
+            attempted_peers = set()
+            retries = 0
+            while True:
+                peer_id = select_best_node(self.gossip, exclude=attempted_peers)
+                peer = self.peer_table.peers.get(peer_id) if peer_id is not None else None
+                if peer is None and peer_id is not None:
+                    peer = self.peers.get(peer_id)
+
+                if peer is None:
+                    if not attempted_peers:
+                        self.task_states[task_id] = "running"
+                        result = await self._run_local(func, args, kwargs)
+                        self.task_states[task_id] = "done"
+                        return result
+                    raise TaskRetryError(
+                        f"Task {task_id} failed: no other live peer is available "
+                        f"after {retries} retries"
                     )
-                    if inspect.isawaitable(result):
-                        result = await result
-            self.task_states[task_id] = "done"
-            return result
+
+                self.task_states[task_id] = "running"
+                dead_event = asyncio.Event()
+                spec = self._task_specs[task_id]
+                spec["peer_id"] = peer_id
+                spec["peer_dead"] = dead_event
+                self._assigned_tasks.setdefault(peer_id, set()).add(task_id)
+                try:
+                    result = await self._submit_assigned(
+                        task_id,
+                        peer_id,
+                        peer,
+                        payload,
+                        digest,
+                        dead_event,
+                    )
+                    self.task_states[task_id] = "done"
+                    return result
+                except _PeerUnavailable as exc:
+                    self.task_states[task_id] = "failed"
+                    attempted_peers.add(peer_id)
+                    retries += 1
+                    if retries > self.max_task_retries:
+                        raise TaskRetryError(
+                            f"Task {task_id} failed: peer {peer_id} became "
+                            f"unavailable after {self.max_task_retries} retries"
+                        ) from exc
+                finally:
+                    self._unassign_task(task_id, peer_id)
+        except asyncio.CancelledError:
+            self.task_states[task_id] = "failed"
+            raise
         except Exception:
             self.task_states[task_id] = "failed"
             raise
+        finally:
+            self._task_specs.pop(task_id, None)
+
+    async def _run_local(self, func, args, kwargs):
+        if inspect.iscoroutinefunction(func):
+            return await func(*args, **kwargs)
+        loop = asyncio.get_running_loop()
+        result = await loop.run_in_executor(None, lambda: func(*args, **kwargs))
+        if inspect.isawaitable(result):
+            return await result
+        return result
+
+    async def _submit_assigned(
+        self,
+        task_id,
+        peer_id,
+        peer,
+        payload,
+        digest,
+        dead_event,
+    ):
+        host, port = peer
+        call = asyncio.create_task(
+            self._submit_raw(
+                host,
+                port,
+                payload,
+                digest,
+                timeout=30.0,
+                task_id=task_id,
+            )
+        )
+        dead = asyncio.create_task(dead_event.wait())
+        try:
+            done, _ = await asyncio.wait(
+                (call, dead),
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if dead in done and dead_event.is_set():
+                raise _PeerUnavailable(f"Peer {peer_id} failed its heartbeat")
+            return await call
+        except (OSError, asyncio.IncompleteReadError, asyncio.TimeoutError) as exc:
+            detection_timeout = (
+                self.heartbeat_interval
+                + self.max_missed_heartbeats
+                * (self.heartbeat_interval + self.peer_timeout)
+                + 0.1
+            )
+            try:
+                await asyncio.wait_for(dead_event.wait(), detection_timeout)
+            except asyncio.TimeoutError:
+                raise _PeerUnavailable(f"Peer {peer_id} stopped responding") from exc
+            raise _PeerUnavailable(f"Peer {peer_id} failed its heartbeat") from exc
+        finally:
+            if not call.done():
+                call.cancel()
+                await asyncio.gather(call, return_exceptions=True)
+            dead.cancel()
+            await asyncio.gather(dead, return_exceptions=True)
+
+    def _unassign_task(self, task_id, peer_id):
+        assigned = self._assigned_tasks.get(peer_id)
+        if assigned is not None:
+            assigned.discard(task_id)
+            if not assigned:
+                self._assigned_tasks.pop(peer_id, None)
+                self._heartbeat_failures.pop(peer_id, None)
+        spec = self._task_specs.get(task_id)
+        if spec is not None:
+            spec["peer_id"] = None
+            spec["peer_dead"] = None
 
     async def submit(self, host, port, func, *args, timeout=30.0, **kwargs):
         """Run func(*args, **kwargs) on the peer at (host, port); return its result."""

@@ -11,6 +11,7 @@ from meshweaver import (
     MeshNode,
     TaskNode,
     RemoteTaskError,
+    TaskRetryError,
     IntegrityError,
     PeerTable,
     generate_dht_node_id,
@@ -334,6 +335,93 @@ class TestRemoteExecution(unittest.TestCase):
                     self.assertEqual(await task, 42)
                     self.assertEqual(client.task_states[task_id], "done")
                     self.assertEqual(server.tasks_executed, 1)
+        run(main())
+
+    def test_submit_task_reroutes_when_assigned_peer_stops(self):
+        async def main():
+            first = TaskNode(
+                gossip_interval=3600,
+                heartbeat_interval=0.02,
+                max_missed_heartbeats=2,
+                peer_timeout=0.02,
+            )
+            second = TaskNode(gossip_interval=3600)
+            client = TaskNode(
+                gossip_interval=3600,
+                heartbeat_interval=0.02,
+                max_missed_heartbeats=2,
+                max_task_retries=2,
+                peer_timeout=0.02,
+            )
+            await first.start()
+            await second.start()
+            await client.start()
+            try:
+                for peer in (first, second):
+                    client.peer_table.insert(peer.node_id, "127.0.0.1", peer.port)
+                now = time.time()
+                client.gossip.records[first.node_id] = ResourceRecord(
+                    first.node_id, 1.0, 10.0, now, 1, "first-task-peer"
+                )
+                client.gossip.records[second.node_id] = ResourceRecord(
+                    second.node_id, 50.0, 10.0, now, 1, "second-task-peer"
+                )
+
+                async def slow_task():
+                    await asyncio.sleep(0.5)
+                    return "completed"
+
+                task = client.submit_task(slow_task)
+                task_id = task.task_id
+
+                async def wait_for_assignment():
+                    while not first._writers:
+                        await asyncio.sleep(0.005)
+
+                await asyncio.wait_for(wait_for_assignment(), timeout=1.0)
+                await asyncio.sleep(0.03)
+                await first.stop()
+
+                self.assertEqual(await asyncio.wait_for(task, timeout=2.0), "completed")
+                self.assertEqual(client.task_states[task_id], "done")
+                self.assertEqual(second.tasks_executed, 1)
+            finally:
+                await client.stop()
+                await second.stop()
+                await first.stop()
+        run(main())
+
+    def test_submit_task_stops_after_retry_limit(self):
+        async def main():
+            peer = TaskNode(
+                gossip_interval=3600,
+                heartbeat_interval=0.01,
+                max_missed_heartbeats=2,
+                peer_timeout=0.01,
+            )
+            client = TaskNode(
+                gossip_interval=3600,
+                heartbeat_interval=0.01,
+                max_missed_heartbeats=2,
+                max_task_retries=0,
+                peer_timeout=0.01,
+            )
+            await peer.start()
+            await client.start()
+            try:
+                client.peer_table.insert(peer.node_id, "127.0.0.1", peer.port)
+                client.gossip.records[peer.node_id] = ResourceRecord(
+                    peer.node_id, 1.0, 10.0, time.time(), 1, "stopped-peer"
+                )
+                await peer.stop()
+
+                task = client.submit_task(lambda: "unreachable")
+                with self.assertRaisesRegex(TaskRetryError, "unavailable"):
+                    await asyncio.wait_for(task, timeout=1.0)
+                self.assertEqual(client.task_states[task.task_id], "failed")
+            finally:
+                await client.stop()
+                await peer.stop()
         run(main())
 
     def test_fixed_port_start_failure_closes_udp_transport(self):
