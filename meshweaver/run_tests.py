@@ -1,11 +1,16 @@
 """Week 1 tests. Run from the project root:  python -m meshweaver.run_tests"""
 
 import asyncio
+import os
 import socket
+import ssl
+import tempfile
 import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
+
+from cryptography import x509
 
 from meshweaver import (
     MeshNode,
@@ -20,6 +25,12 @@ from meshweaver import (
 )
 from meshweaver.gossip import ResourceRecord
 from meshweaver.router import select_best_node
+from meshweaver.security import (
+    create_client_context,
+    create_server_context,
+    generate_ca,
+    generate_node_certificate,
+)
 from meshweaver.task_node import serialize_task, deserialize_task, sha256_hex
 
 
@@ -77,6 +88,138 @@ class TestSerialization(unittest.TestCase):
         payload, digest = serialize_task(len, [1, 2, 3])
         with self.assertRaises(IntegrityError):
             deserialize_task(payload[:-1] + b"X", digest)
+
+
+class TestSecurityCertificates(unittest.TestCase):
+    def test_generates_ca_and_node_certificate(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            ca_cert, ca_key = generate_ca(temp_dir)
+            node_cert, node_key = generate_node_certificate(
+                temp_dir,
+                "localhost",
+                ca_cert,
+                ca_key,
+            )
+
+            self.assertTrue(ca_cert.is_file())
+            self.assertTrue(ca_key.is_file())
+            self.assertTrue(node_cert.is_file())
+            self.assertTrue(node_key.is_file())
+            ca = x509.load_pem_x509_certificate(ca_cert.read_bytes())
+            node = x509.load_pem_x509_certificate(node_cert.read_bytes())
+            self.assertTrue(
+                ca.extensions.get_extension_for_class(x509.BasicConstraints).value.ca
+            )
+            self.assertFalse(
+                node.extensions.get_extension_for_class(x509.BasicConstraints).value.ca
+            )
+            self.assertEqual(node.issuer, ca.subject)
+
+    def test_mutual_tls_accepts_a_client_certificate_from_the_ca(self):
+        async def main():
+            with tempfile.TemporaryDirectory() as temp_dir:
+                ca_cert, ca_key = generate_ca(temp_dir)
+                server_cert, server_key = generate_node_certificate(
+                    temp_dir, "localhost", ca_cert, ca_key
+                )
+                client_cert, client_key = generate_node_certificate(
+                    temp_dir, "client", ca_cert, ca_key
+                )
+                server_context = create_server_context(
+                    server_cert, server_key, ca_cert
+                )
+                client_context = create_client_context(
+                    client_cert, client_key, ca_cert
+                )
+
+                async def handle_client(reader, writer):
+                    writer.write(b"ok")
+                    await writer.drain()
+                    writer.close()
+                    await writer.wait_closed()
+
+                server = await asyncio.start_server(
+                    handle_client,
+                    "127.0.0.1",
+                    0,
+                    ssl=server_context,
+                )
+                try:
+                    port = server.sockets[0].getsockname()[1]
+                    writer = None
+                    reader, writer = await asyncio.open_connection(
+                        "127.0.0.1",
+                        port,
+                        ssl=client_context,
+                        server_hostname="localhost",
+                    )
+                    self.assertEqual(await reader.readexactly(2), b"ok")
+                finally:
+                    if writer is not None:
+                        writer.close()
+                        await asyncio.gather(
+                            writer.wait_closed(),
+                            return_exceptions=True,
+                        )
+                    server.close()
+                    await server.wait_closed()
+        run(main())
+
+    def test_mutual_tls_rejects_a_client_certificate_from_another_ca(self):
+        async def main():
+            with tempfile.TemporaryDirectory() as temp_dir:
+                trusted_dir = os.path.join(temp_dir, "trusted")
+                untrusted_dir = os.path.join(temp_dir, "untrusted")
+                trusted_ca, trusted_key = generate_ca(trusted_dir)
+                other_ca, other_key = generate_ca(untrusted_dir)
+                server_cert, server_key = generate_node_certificate(
+                    trusted_dir, "localhost", trusted_ca, trusted_key
+                )
+                client_cert, client_key = generate_node_certificate(
+                    untrusted_dir, "untrusted-client", other_ca, other_key
+                )
+                server_context = create_server_context(
+                    server_cert, server_key, trusted_ca
+                )
+                client_context = create_client_context(
+                    client_cert, client_key, trusted_ca
+                )
+
+                async def handle_client(reader, writer):
+                    writer.write(b"accepted")
+                    await writer.drain()
+                    writer.close()
+                    await writer.wait_closed()
+
+                server = await asyncio.start_server(
+                    handle_client,
+                    "127.0.0.1",
+                    0,
+                    ssl=server_context,
+                )
+                try:
+                    port = server.sockets[0].getsockname()[1]
+                    writer = None
+                    with self.assertRaises(
+                        (ssl.SSLError, asyncio.IncompleteReadError, ConnectionError)
+                    ):
+                        reader, writer = await asyncio.open_connection(
+                            "127.0.0.1",
+                            port,
+                            ssl=client_context,
+                            server_hostname="localhost",
+                        )
+                        await reader.readexactly(1)
+                finally:
+                    if writer is not None:
+                        writer.close()
+                        await asyncio.gather(
+                            writer.wait_closed(),
+                            return_exceptions=True,
+                        )
+                    server.close()
+                    await server.wait_closed()
+        run(main())
 
 
 class TestDHT(unittest.TestCase):
