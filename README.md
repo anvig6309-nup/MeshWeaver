@@ -42,6 +42,8 @@ milestones.
   that propagate through the mesh.
 - **Failure handling:** Remove peers that stop responding and
   discard stale resource records.
+- **Optional channel security:** Mutual TLS for task transfers and
+  HMAC-SHA256 authentication for UDP control and gossip messages.
 
 ## Week 1 status
 
@@ -60,12 +62,11 @@ milestones.
 Week 2 extends the Week 1 UDP/TCP node design without replacing
 its ping or remote task execution APIs. Automated coverage
 includes DHT, three-node discovery, resource gossip, peer failure
-removal, lifecycle cleanup, and remote task execution (27 tests).
+removal, lifecycle cleanup, and remote task execution.
 
 The DHT and gossip protocols are educational implementations, not
-production-grade or full Kademlia implementations. Future work can
-add stronger identity and message authentication, task
-reassignment, and more comprehensive failure handling.
+production-grade or full Kademlia implementations. Task reassignment
+and more comprehensive failure handling remain future work.
 
 ## Project layout
 
@@ -138,6 +139,17 @@ propagated peers, and prints CPU/RAM resource records.
      runs the function. Async functions are awaited; blocking
      functions run in an executor. The result or remote error is
      returned to the caller.
+   - Configure `tls_certfile`, `tls_keyfile`, and `tls_ca_file` on
+     each `TaskNode` to enable mutual TLS. Both peers must use node
+     certificates signed by the configured CA, and the certificate
+     must match the host used for the connection.
+3. **UDP authentication:** Pass the same non-empty `udp_hmac_key`
+   (string or bytes) to every `MeshNode` or `TaskNode` to authenticate
+   ping, peer-discovery, and gossip datagrams with HMAC-SHA256. A node
+   configured with a key drops unsigned or incorrectly signed packets.
+
+If these options are omitted, task TCP and UDP remain in legacy
+insecure mode and the node logs a warning for each disabled channel.
 
 Tasks use TCP because pickled functions can exceed the size of a
 UDP datagram.
@@ -202,11 +214,13 @@ node.gossip.get_resource(peer_node_id)
 
 - The DHT and gossip implementations are educational and not
   production-grade.
-- Peer and message authentication are not yet implemented.
+- Security is opt-in; legacy configurations do not authenticate peers
+  or UDP messages.
 - Failed tasks are not reassigned to other nodes.
 
 ## Security note
 
 Unpickling runs code. Only connect nodes you trust. SHA-256
 detects corruption; it does not authenticate senders.
-Authentication may be added in a later week.
+Configure mutual TLS and UDP HMAC authentication when operating across
+untrusted networks. Only use task execution with peers you trust.

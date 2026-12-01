@@ -63,6 +63,20 @@ class TestMesh(unittest.TestCase):
                 self.assertIsNotNone(await a.ping("127.0.0.1", b.port))
         run(main())
 
+    def test_bad_udp_hmac_packet_is_dropped(self):
+        async def main():
+            async with MeshNode(udp_hmac_key="shared secret") as node:
+                node._transport.sendto(
+                    b'{"type":"PING","id":"test","node_id":"'
+                    + b"aa" * 32
+                    + b'","hmac":"invalid"}',
+                    ("127.0.0.1", node.port),
+                )
+                await asyncio.sleep(0.02)
+                self.assertNotIn("aa" * 32, node.peers)
+                self.assertNotIn("aa" * 32, node.peer_table.peers)
+        run(main())
+
     def test_node_stop_is_idempotent(self):
         async def main():
             node = MeshNode()
@@ -219,6 +233,90 @@ class TestSecurityCertificates(unittest.TestCase):
                         )
                     server.close()
                     await server.wait_closed()
+        run(main())
+
+    def test_task_transfer_uses_mutual_tls(self):
+        async def main():
+            with tempfile.TemporaryDirectory() as temp_dir:
+                ca_cert, ca_key = generate_ca(temp_dir)
+                server_cert, server_key = generate_node_certificate(
+                    temp_dir,
+                    "server",
+                    ca_cert,
+                    ca_key,
+                    subject_alt_names=["127.0.0.1"],
+                )
+                client_cert, client_key = generate_node_certificate(
+                    temp_dir,
+                    "client",
+                    ca_cert,
+                    ca_key,
+                    subject_alt_names=["127.0.0.1"],
+                )
+                async with TaskNode(
+                    tls_certfile=server_cert,
+                    tls_keyfile=server_key,
+                    tls_ca_file=ca_cert,
+                    gossip_interval=3600,
+                ) as server:
+                    async with TaskNode(
+                        tls_certfile=client_cert,
+                        tls_keyfile=client_key,
+                        tls_ca_file=ca_cert,
+                        gossip_interval=3600,
+                    ) as client:
+                        result = await client.submit(
+                            "127.0.0.1",
+                            server.port,
+                            lambda value: value * 2,
+                            21,
+                        )
+                        self.assertEqual(result, 42)
+                        self.assertEqual(server.tasks_executed, 1)
+        run(main())
+
+    def test_task_transfer_rejects_client_certificate_from_another_ca(self):
+        async def main():
+            with tempfile.TemporaryDirectory() as temp_dir:
+                trusted_dir = os.path.join(temp_dir, "trusted")
+                untrusted_dir = os.path.join(temp_dir, "untrusted")
+                trusted_ca, trusted_key = generate_ca(trusted_dir)
+                other_ca, other_key = generate_ca(untrusted_dir)
+                server_cert, server_key = generate_node_certificate(
+                    trusted_dir,
+                    "server",
+                    trusted_ca,
+                    trusted_key,
+                    subject_alt_names=["127.0.0.1"],
+                )
+                client_cert, client_key = generate_node_certificate(
+                    untrusted_dir,
+                    "untrusted-client",
+                    other_ca,
+                    other_key,
+                    subject_alt_names=["127.0.0.1"],
+                )
+                async with TaskNode(
+                    tls_certfile=server_cert,
+                    tls_keyfile=server_key,
+                    tls_ca_file=trusted_ca,
+                    gossip_interval=3600,
+                ) as server:
+                    async with TaskNode(
+                        tls_certfile=client_cert,
+                        tls_keyfile=client_key,
+                        tls_ca_file=trusted_ca,
+                        gossip_interval=3600,
+                    ) as client:
+                        with self.assertRaises(
+                            (ssl.SSLError, asyncio.IncompleteReadError, ConnectionError)
+                        ):
+                            await client.submit(
+                                "127.0.0.1",
+                                server.port,
+                                lambda: "must not run",
+                            )
+                        self.assertEqual(server.tasks_executed, 0)
         run(main())
 
 

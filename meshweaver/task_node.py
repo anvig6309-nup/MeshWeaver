@@ -17,6 +17,7 @@ import hashlib
 import hmac
 import inspect
 import json
+import logging
 import struct
 import traceback
 import uuid
@@ -25,9 +26,11 @@ import cloudpickle
 
 from .mesh_node import MeshNode
 from .router import select_best_node
+from .security import create_client_context, create_server_context
 
 MAX_PAYLOAD = 10 * 1024 * 1024  # 10 MB safety cap
 MAX_HEADER = 64 * 1024
+logger = logging.getLogger(__name__)
 
 
 class IntegrityError(Exception):
@@ -98,9 +101,29 @@ class TaskNode(MeshNode):
         heartbeat_interval=1.0,
         max_missed_heartbeats=3,
         max_task_retries=3,
+        tls_certfile=None,
+        tls_keyfile=None,
+        tls_ca_file=None,
         **kwargs,
     ):
         super().__init__(host, port, node_id, **kwargs)
+        tls_files = (tls_certfile, tls_keyfile, tls_ca_file)
+        if any(path is not None for path in tls_files) and not all(
+            path is not None for path in tls_files
+        ):
+            raise ValueError(
+                "tls_certfile, tls_keyfile, and tls_ca_file must be configured together"
+            )
+        if all(path is not None for path in tls_files):
+            self._server_ssl_context = create_server_context(*tls_files)
+            self._client_ssl_context = create_client_context(*tls_files)
+        else:
+            self._server_ssl_context = None
+            self._client_ssl_context = None
+            logger.warning(
+                "Task transfer TLS is disabled; configure tls_certfile, "
+                "tls_keyfile, and tls_ca_file for mutual TLS"
+            )
         if heartbeat_interval <= 0:
             raise ValueError("heartbeat_interval must be positive")
         if max_missed_heartbeats < 1:
@@ -127,7 +150,10 @@ class TaskNode(MeshNode):
             await super().start()
             try:
                 self._server = await asyncio.start_server(
-                    self._handle_client, self.host, self.port
+                    self._handle_client,
+                    self.host,
+                    self.port,
+                    ssl=self._server_ssl_context,
                 )
                 self._start_heartbeat_monitor()
                 return self
@@ -140,7 +166,10 @@ class TaskNode(MeshNode):
             await super().start()
             try:
                 self._server = await asyncio.start_server(
-                    self._handle_client, self.host, self.port
+                    self._handle_client,
+                    self.host,
+                    self.port,
+                    ssl=self._server_ssl_context,
                 )
                 self._start_heartbeat_monitor()
                 return self
@@ -423,7 +452,12 @@ class TaskNode(MeshNode):
         task_id=None,
     ):
         async def _go():
-            reader, writer = await asyncio.open_connection(host, port)
+            reader, writer = await asyncio.open_connection(
+                host,
+                port,
+                ssl=self._client_ssl_context,
+                server_hostname=host if self._client_ssl_context is not None else None,
+            )
             try:
                 header = {"type": "TASK", "task_id": task_id or uuid.uuid4().hex,
                           "node_id": self.node_id}
