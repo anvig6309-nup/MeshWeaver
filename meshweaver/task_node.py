@@ -6,6 +6,7 @@ travel over TCP on the SAME port number as the node's UDP socket.
 TCP frame (both directions):
     [4-byte big-endian header length][JSON header][payload bytes]
 Header: {"type": "TASK"|"RESULT"|"ERROR", "task_id": ..., "sha256": ..., "size": N}
+Signed requests also include public_key, timestamp, nonce, and signature.
 
 SECURITY NOTE: unpickling executes code. Only run nodes on networks/peers you
 trust. The SHA-256 digest detects corruption/tampering in transit; it is NOT
@@ -18,7 +19,9 @@ import hmac
 import inspect
 import json
 import logging
+import math
 import struct
+import time
 import traceback
 import uuid
 
@@ -26,11 +29,25 @@ import cloudpickle
 
 from .mesh_node import MeshNode
 from .router import select_best_node
-from .security import create_client_context, create_server_context
+from .security import (
+    create_client_context,
+    create_server_context,
+    load_signing_key,
+    load_trusted_peers,
+    sign_task,
+    verify_task,
+)
 
 MAX_PAYLOAD = 10 * 1024 * 1024  # 10 MB safety cap
 MAX_HEADER = 64 * 1024
 logger = logging.getLogger(__name__)
+
+
+def _is_finite_number(value):
+    try:
+        return math.isfinite(value)
+    except (OverflowError, TypeError, ValueError):
+        return False
 
 
 class IntegrityError(Exception):
@@ -47,6 +64,10 @@ class TaskRetryError(Exception):
 
 class _PeerUnavailable(Exception):
     """The peer assigned to a task failed its heartbeat checks."""
+
+
+class TaskAuthenticationError(Exception):
+    """A signed task request failed authentication or replay checks."""
 
 
 # ---------- serialization helpers ----------
@@ -104,6 +125,9 @@ class TaskNode(MeshNode):
         tls_certfile=None,
         tls_keyfile=None,
         tls_ca_file=None,
+        signing_key=None,
+        trusted_peers_file=None,
+        replay_window=60.0,
         **kwargs,
     ):
         super().__init__(host, port, node_id, **kwargs)
@@ -123,6 +147,30 @@ class TaskNode(MeshNode):
             logger.warning(
                 "Task transfer TLS is disabled; configure tls_certfile, "
                 "tls_keyfile, and tls_ca_file for mutual TLS"
+            )
+        if (
+            not isinstance(replay_window, (int, float))
+            or isinstance(replay_window, bool)
+            or replay_window <= 0
+            or not _is_finite_number(replay_window)
+        ):
+            raise ValueError("replay_window must be a positive finite number")
+        if (signing_key is None) != (trusted_peers_file is None):
+            raise ValueError(
+                "signing_key and trusted_peers_file must be configured together"
+            )
+        self._signing_key = None
+        self._trusted_public_keys = frozenset()
+        self._seen_task_nonces = {}
+        self._last_nonce_cleanup = 0.0
+        self.replay_window = replay_window
+        if signing_key is not None:
+            self._signing_key = load_signing_key(signing_key)
+            self._trusted_public_keys = load_trusted_peers(trusted_peers_file)
+        else:
+            logger.warning(
+                "Task request signing is disabled; configure signing_key and "
+                "trusted_peers_file to authenticate task submitters"
             )
         if heartbeat_interval <= 0:
             raise ValueError("heartbeat_interval must be positive")
@@ -263,6 +311,7 @@ class TaskNode(MeshNode):
                 raise ValueError("expected TASK frame")
             task_id = header.get("task_id")
             try:
+                self._verify_task_request(header, payload)
                 func, args, kwargs = deserialize_task(payload, header["sha256"])
                 loop = asyncio.get_running_loop()
                 if inspect.iscoroutinefunction(func):
@@ -292,6 +341,46 @@ class TaskNode(MeshNode):
             await self._wait_for_writer(writer)
             self._writers.discard(writer)
             self._handlers.discard(handler)
+
+    def _verify_task_request(self, header, payload):
+        if self._signing_key is None:
+            return
+
+        public_key = header.get("public_key")
+        timestamp = header.get("timestamp")
+        nonce = header.get("nonce")
+        signature = header.get("signature")
+        if (
+            not isinstance(public_key, str)
+            or public_key not in self._trusted_public_keys
+        ):
+            raise TaskAuthenticationError("task submitter is not trusted")
+        if (
+            not isinstance(timestamp, (int, float))
+            or isinstance(timestamp, bool)
+            or not _is_finite_number(timestamp)
+            or abs(time.time() - timestamp) > self.replay_window
+        ):
+            raise TaskAuthenticationError(
+                "task request timestamp is outside the allowed window"
+            )
+        if not isinstance(nonce, str) or not nonce:
+            raise TaskAuthenticationError("task request nonce is missing")
+        if not verify_task(payload, public_key, timestamp, nonce, signature):
+            raise TaskAuthenticationError("task request signature is invalid")
+
+        now = time.time()
+        if now - self._last_nonce_cleanup >= min(self.replay_window, 30.0):
+            self._seen_task_nonces = {
+                key: signed_at
+                for key, signed_at in self._seen_task_nonces.items()
+                if now - signed_at <= self.replay_window
+            }
+            self._last_nonce_cleanup = now
+        nonce_key = (public_key, nonce)
+        if nonce_key in self._seen_task_nonces:
+            raise TaskAuthenticationError("task request nonce has already been used")
+        self._seen_task_nonces[nonce_key] = timestamp
 
     # ---------- sending side ----------
     def submit_task(self, func, *args, **kwargs):
@@ -461,6 +550,15 @@ class TaskNode(MeshNode):
             try:
                 header = {"type": "TASK", "task_id": task_id or uuid.uuid4().hex,
                           "node_id": self.node_id}
+                if self._signing_key is not None:
+                    header.update(
+                        sign_task(
+                            self._signing_key,
+                            payload,
+                            time.time(),
+                            uuid.uuid4().hex,
+                        )
+                    )
                 raw = json.dumps(dict(header, size=len(payload), sha256=digest)).encode()
                 writer.write(struct.pack(">I", len(raw)) + raw + payload)
                 await writer.drain()

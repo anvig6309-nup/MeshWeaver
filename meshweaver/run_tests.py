@@ -1,9 +1,12 @@
 """Week 1 tests. Run from the project root:  python -m meshweaver.run_tests"""
 
 import asyncio
+import json
 import os
+from pathlib import Path
 import socket
 import ssl
+import struct
 import tempfile
 import time
 import unittest
@@ -30,8 +33,16 @@ from meshweaver.security import (
     create_server_context,
     generate_ca,
     generate_node_certificate,
+    generate_signing_key,
+    public_key_to_text,
+    sign_task,
 )
-from meshweaver.task_node import serialize_task, deserialize_task, sha256_hex
+from meshweaver.task_node import (
+    _read_frame,
+    serialize_task,
+    deserialize_task,
+    sha256_hex,
+)
 
 
 def run(coro):
@@ -317,6 +328,279 @@ class TestSecurityCertificates(unittest.TestCase):
                                 lambda: "must not run",
                             )
                         self.assertEqual(server.tasks_executed, 0)
+        run(main())
+
+
+class TestSignedTaskRequests(unittest.TestCase):
+    @staticmethod
+    def _write_trusted_peers(path, public_keys):
+        Path(path).write_text(json.dumps(list(public_keys)), encoding="utf-8")
+
+    @staticmethod
+    async def _send_request(client, port, payload, signed_fields=None):
+        header = {
+            "type": "TASK",
+            "task_id": "signed-task-test",
+            "node_id": client.node_id,
+        }
+        if signed_fields is not None:
+            header.update(signed_fields)
+        header["size"] = len(payload)
+        header["sha256"] = sha256_hex(payload)
+        encoded_header = json.dumps(header).encode("utf-8")
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        try:
+            writer.write(
+                struct.pack(">I", len(encoded_header))
+                + encoded_header
+                + payload
+            )
+            await writer.drain()
+            return await _read_frame(reader)
+        finally:
+            writer.close()
+            await asyncio.gather(writer.wait_closed(), return_exceptions=True)
+
+    def test_valid_signed_task_runs(self):
+        async def main():
+            with tempfile.TemporaryDirectory() as temp_dir:
+                server_key = generate_signing_key()
+                client_key = generate_signing_key()
+                server_trust = os.path.join(temp_dir, "server-trust.json")
+                client_trust = os.path.join(temp_dir, "client-trust.json")
+                self._write_trusted_peers(
+                    server_trust, [public_key_to_text(client_key)]
+                )
+                self._write_trusted_peers(client_trust, [])
+                async with TaskNode(
+                    signing_key=server_key,
+                    trusted_peers_file=server_trust,
+                    gossip_interval=3600,
+                ) as server:
+                    async with TaskNode(
+                        signing_key=client_key,
+                        trusted_peers_file=client_trust,
+                        gossip_interval=3600,
+                    ) as client:
+                        result = await client.submit(
+                            "127.0.0.1",
+                            server.port,
+                            lambda value: value * 2,
+                            21,
+                        )
+                        self.assertEqual(result, 42)
+                        self.assertEqual(server.tasks_executed, 1)
+        run(main())
+
+    def test_unsigned_task_is_rejected(self):
+        async def main():
+            with tempfile.TemporaryDirectory() as temp_dir:
+                server_key = generate_signing_key()
+                trust_file = os.path.join(temp_dir, "trust.json")
+                self._write_trusted_peers(trust_file, [])
+                async with TaskNode(
+                    signing_key=server_key,
+                    trusted_peers_file=trust_file,
+                    gossip_interval=3600,
+                ) as server:
+                    async with TaskNode(gossip_interval=3600) as client:
+                        with self.assertRaisesRegex(
+                            RemoteTaskError, "signature|trusted"
+                        ):
+                            await client.submit(
+                                "127.0.0.1",
+                                server.port,
+                                lambda: "must not run",
+                            )
+                        self.assertEqual(server.tasks_executed, 0)
+        run(main())
+
+    def test_signature_made_by_wrong_key_is_rejected(self):
+        async def main():
+            with tempfile.TemporaryDirectory() as temp_dir:
+                trusted_key = generate_signing_key()
+                wrong_key = generate_signing_key()
+                server_key = generate_signing_key()
+                server_trust = os.path.join(temp_dir, "server-trust.json")
+                client_trust = os.path.join(temp_dir, "client-trust.json")
+                self._write_trusted_peers(
+                    server_trust, [public_key_to_text(trusted_key)]
+                )
+                self._write_trusted_peers(client_trust, [])
+                async with TaskNode(
+                    signing_key=server_key,
+                    trusted_peers_file=server_trust,
+                    gossip_interval=3600,
+                ) as server:
+                    async with TaskNode(
+                        signing_key=wrong_key,
+                        trusted_peers_file=client_trust,
+                        gossip_interval=3600,
+                    ) as client:
+                        payload, _ = serialize_task(lambda: "must not run")
+                        signed_fields = sign_task(
+                            wrong_key, payload, time.time(), "wrong-key-nonce"
+                        )
+                        signed_fields["public_key"] = public_key_to_text(trusted_key)
+                        header, body = await self._send_request(
+                            client, server.port, payload, signed_fields
+                        )
+                        self.assertEqual(header["type"], "ERROR")
+                        self.assertEqual(
+                            json.loads(body)["kind"], "TaskAuthenticationError"
+                        )
+                        self.assertEqual(server.tasks_executed, 0)
+        run(main())
+
+    def test_unknown_signing_key_is_rejected(self):
+        async def main():
+            with tempfile.TemporaryDirectory() as temp_dir:
+                server_key = generate_signing_key()
+                client_key = generate_signing_key()
+                unknown_key = generate_signing_key()
+                server_trust = os.path.join(temp_dir, "server-trust.json")
+                client_trust = os.path.join(temp_dir, "client-trust.json")
+                self._write_trusted_peers(
+                    server_trust, [public_key_to_text(unknown_key)]
+                )
+                self._write_trusted_peers(client_trust, [])
+                async with TaskNode(
+                    signing_key=server_key,
+                    trusted_peers_file=server_trust,
+                    gossip_interval=3600,
+                ) as server:
+                    async with TaskNode(
+                        signing_key=client_key,
+                        trusted_peers_file=client_trust,
+                        gossip_interval=3600,
+                    ) as client:
+                        with self.assertRaisesRegex(
+                            RemoteTaskError, "not trusted"
+                        ):
+                            await client.submit(
+                                "127.0.0.1",
+                                server.port,
+                                lambda: "must not run",
+                            )
+                        self.assertEqual(server.tasks_executed, 0)
+        run(main())
+
+    def test_tampered_signed_payload_is_rejected_before_unpickling(self):
+        async def main():
+            with tempfile.TemporaryDirectory() as temp_dir:
+                server_key = generate_signing_key()
+                client_key = generate_signing_key()
+                server_trust = os.path.join(temp_dir, "server-trust.json")
+                client_trust = os.path.join(temp_dir, "client-trust.json")
+                self._write_trusted_peers(
+                    server_trust, [public_key_to_text(client_key)]
+                )
+                self._write_trusted_peers(client_trust, [])
+                async with TaskNode(
+                    signing_key=server_key,
+                    trusted_peers_file=server_trust,
+                    gossip_interval=3600,
+                ) as server:
+                    async with TaskNode(
+                        signing_key=client_key,
+                        trusted_peers_file=client_trust,
+                        gossip_interval=3600,
+                    ) as client:
+                        payload, _ = serialize_task(lambda: "must not run")
+                        signed_fields = sign_task(
+                            client_key, payload, time.time(), "tampered-nonce"
+                        )
+                        tampered_payload = payload[:-1] + bytes(
+                            [payload[-1] ^ 1]
+                        )
+                        header, body = await self._send_request(
+                            client, server.port, tampered_payload, signed_fields
+                        )
+                        self.assertEqual(header["type"], "ERROR")
+                        self.assertEqual(
+                            json.loads(body)["kind"], "TaskAuthenticationError"
+                        )
+                        self.assertEqual(server.tasks_executed, 0)
+        run(main())
+
+    def test_expired_signed_task_is_rejected(self):
+        async def main():
+            with tempfile.TemporaryDirectory() as temp_dir:
+                server_key = generate_signing_key()
+                client_key = generate_signing_key()
+                server_trust = os.path.join(temp_dir, "server-trust.json")
+                client_trust = os.path.join(temp_dir, "client-trust.json")
+                self._write_trusted_peers(
+                    server_trust, [public_key_to_text(client_key)]
+                )
+                self._write_trusted_peers(client_trust, [])
+                async with TaskNode(
+                    signing_key=server_key,
+                    trusted_peers_file=server_trust,
+                    gossip_interval=3600,
+                ) as server:
+                    async with TaskNode(
+                        signing_key=client_key,
+                        trusted_peers_file=client_trust,
+                        gossip_interval=3600,
+                    ) as client:
+                        payload, _ = serialize_task(lambda: "must not run")
+                        signed_fields = sign_task(
+                            client_key,
+                            payload,
+                            time.time() - 61,
+                            "expired-nonce",
+                        )
+                        header, body = await self._send_request(
+                            client, server.port, payload, signed_fields
+                        )
+                        self.assertEqual(header["type"], "ERROR")
+                        self.assertIn(
+                            "timestamp", json.loads(body)["message"]
+                        )
+                        self.assertEqual(server.tasks_executed, 0)
+        run(main())
+
+    def test_replayed_signed_task_is_rejected(self):
+        async def main():
+            with tempfile.TemporaryDirectory() as temp_dir:
+                server_key = generate_signing_key()
+                client_key = generate_signing_key()
+                server_trust = os.path.join(temp_dir, "server-trust.json")
+                client_trust = os.path.join(temp_dir, "client-trust.json")
+                self._write_trusted_peers(
+                    server_trust, [public_key_to_text(client_key)]
+                )
+                self._write_trusted_peers(client_trust, [])
+                async with TaskNode(
+                    signing_key=server_key,
+                    trusted_peers_file=server_trust,
+                    gossip_interval=3600,
+                ) as server:
+                    async with TaskNode(
+                        signing_key=client_key,
+                        trusted_peers_file=client_trust,
+                        gossip_interval=3600,
+                    ) as client:
+                        payload, _ = serialize_task(sum, [1, 2, 3])
+                        signed_fields = sign_task(
+                            client_key,
+                            payload,
+                            time.time() + 30,
+                            "replayed-nonce",
+                        )
+                        first_header, _ = await self._send_request(
+                            client, server.port, payload, signed_fields
+                        )
+                        second_header, second_body = await self._send_request(
+                            client, server.port, payload, signed_fields
+                        )
+                        self.assertEqual(first_header["type"], "RESULT")
+                        self.assertEqual(second_header["type"], "ERROR")
+                        self.assertEqual(
+                            json.loads(second_body)["kind"], "TaskAuthenticationError"
+                        )
+                        self.assertEqual(server.tasks_executed, 1)
         run(main())
 
 
