@@ -27,6 +27,7 @@ from meshweaver import (
     xor_distance,
 )
 from meshweaver.gossip import ResourceRecord
+from meshweaver.dashboard import Dashboard
 from meshweaver.router import select_best_node
 from meshweaver.security import (
     create_client_context,
@@ -809,6 +810,158 @@ class TestRouter(unittest.TestCase):
 
         with patch("meshweaver.router.time.time", return_value=now):
             self.assertIsNone(select_best_node(peers))
+
+
+class TestDashboard(unittest.TestCase):
+    def test_build_table_shows_local_peer_metrics_and_heartbeat_status(self):
+        now = 100.0
+        local_id = "local-node-id"
+        alive_id = "alive-peer-id"
+        dead_id = "dead-peer-id"
+        peer_table = SimpleNamespace(
+            peers={
+                alive_id: ("127.0.0.1", 9001),
+                dead_id: ("127.0.0.2", 9002),
+            },
+            _failures={},
+            items=lambda: iter(
+                [
+                    (alive_id, "127.0.0.1", 9001),
+                    (dead_id, "127.0.0.2", 9002),
+                ]
+            ),
+        )
+        node = SimpleNamespace(
+            node_id=local_id,
+            host="127.0.0.1",
+            port=9000,
+            peer_table=peer_table,
+            gossip=SimpleNamespace(
+                stale_after=30.0,
+                records={
+                    local_id: ResourceRecord(
+                        local_id, 5.0, 10.0, 99.0, 1, "local-message"
+                    ),
+                    alive_id: ResourceRecord(
+                        alive_id, 20.25, 30.75, 95.0, 1, "alive-message"
+                    ),
+                }
+            ),
+            _heartbeat_failures={dead_id: 3},
+            max_missed_heartbeats=3,
+            _server_ssl_context=object(),
+            _client_ssl_context=None,
+            _udp_hmac_key=b"shared",
+            _signing_key=object(),
+        )
+        dashboard = Dashboard(node)
+        table = dashboard.build_table(now=now)
+
+        def plain(cell):
+            return cell.plain if hasattr(cell, "plain") else str(cell)
+
+        rows = [
+            [plain(column._cells[index]) for column in table.columns]
+            for index in range(len(table.rows))
+        ]
+        self.assertEqual(len(rows), 3)
+        self.assertEqual(
+            rows[0],
+            [
+                "local-node-i (local)",
+                "127.0.0.1:9000",
+                "5.0%",
+                "10.0%",
+                "1.0s",
+                "LOCAL",
+            ],
+        )
+        self.assertEqual(
+            rows[1],
+            [
+                alive_id[:12],
+                "127.0.0.1:9001",
+                "20.2%",
+                "30.8%",
+                "5.0s",
+                "ALIVE",
+            ],
+        )
+        self.assertEqual(rows[2][0], dead_id[:12])
+        self.assertEqual(rows[2][-1], "DEAD")
+        self.assertEqual(rows[2][2:5], ["-", "-", "-"])
+        header = dashboard.build_header().renderable.plain
+        self.assertIn("Peers: 2", header)
+        self.assertIn("TLS: ON", header)
+        self.assertIn("HMAC: ON", header)
+        self.assertIn("Signing: ON", header)
+
+    def test_build_table_uses_authoritative_peer_addresses(self):
+        first_id = "first-peer-id"
+        second_id = "second-peer-id"
+        peer_table = SimpleNamespace(
+            peers={
+                first_id: ("127.0.0.1", 9001),
+                second_id: ("127.0.0.1", 9001),
+            },
+            _failures={},
+            items=lambda: iter(
+                [
+                    (first_id, "127.0.0.1", 9001),
+                    (second_id, "127.0.0.1", 9001),
+                ]
+            ),
+        )
+        node = SimpleNamespace(
+            node_id="local-node-id",
+            host="127.0.0.1",
+            port=9000,
+            peer_table=peer_table,
+            gossip=SimpleNamespace(stale_after=30.0, records={}),
+            _heartbeat_failures={},
+            max_missed_heartbeats=3,
+        )
+        dashboard = Dashboard(
+            node,
+            peer_addresses={
+                first_id: ("127.0.0.2", 9002),
+                second_id: ("127.0.0.3", 9003),
+            },
+        )
+        table = dashboard.build_table(now=100.0)
+        addresses = [
+            table.columns[1]._cells[index]
+            for index in range(1, len(table.rows))
+        ]
+        self.assertEqual(addresses, ["127.0.0.2:9002", "127.0.0.3:9003"])
+
+    def test_peer_with_expired_gossip_is_stale(self):
+        now = 100.0
+        peer_id = "stale-peer-id"
+        peer_table = SimpleNamespace(
+            peers={peer_id: ("127.0.0.1", 9001)},
+            _failures={},
+            items=lambda: iter([(peer_id, "127.0.0.1", 9001)]),
+        )
+        node = SimpleNamespace(
+            node_id="local-node-id",
+            host="127.0.0.1",
+            port=9000,
+            peer_table=peer_table,
+            gossip=SimpleNamespace(
+                stale_after=30.0,
+                records={
+                    peer_id: ResourceRecord(
+                        peer_id, 0.0, 20.0, now - 64.8, 1, "stale-message"
+                    )
+                },
+            ),
+            _heartbeat_failures={},
+            max_missed_heartbeats=3,
+        )
+        table = Dashboard(node).build_table(now=now)
+        status = table.columns[-1]._cells[-1]
+        self.assertEqual(status.plain, "STALE")
 
 
 class TestRemoteExecution(unittest.TestCase):

@@ -40,10 +40,13 @@ milestones.
   learn about further peers through peer exchange.
 - **Resource gossip:** Periodically publish CPU and RAM readings
   that propagate through the mesh.
+- **Live topology dashboard:** View known peers, resource gossip,
+  liveness, and security configuration in the terminal.
 - **Failure handling:** Remove peers that stop responding and
   discard stale resource records.
 - **Optional channel security:** Mutual TLS for task transfers and
-  HMAC-SHA256 authentication for UDP control and gossip messages.
+  HMAC-SHA256 authentication for UDP control and gossip messages, plus
+  optional Ed25519 task signatures and trusted submitter allowlists.
 
 ## Week 1 status
 
@@ -78,10 +81,14 @@ MeshWeaver/
     dht.py
     gossip.py
     task_node.py
+    security/
+      certs.py
+      signing.py
     run_tests.py
   demo_node.py
   demo_client.py
   demo_week2.py
+  demo_dashboard.py
   requirements.txt
 ```
 
@@ -94,6 +101,7 @@ MeshWeaver/
 - `demo_node.py`: start a node
 - `demo_client.py`: ping a node and run a function on it
 - `demo_week2.py`: three-node discovery and gossip demo
+- `demo_dashboard.py`: live dashboard for a three-node local mesh
 
 ## Install
 
@@ -135,6 +143,18 @@ propagated peers, and prints CPU/RAM resource records.
    func, *args)`
    - `cloudpickle.dumps((func, args, kwargs))` produces the payload.
    - The SHA-256 digest of the payload is sent in the header.
+   - Configure `signing_key` and `trusted_peers_file` on each
+     `TaskNode` to require signed requests. `signing_key` accepts an
+     Ed25519 private-key object or PEM file path. The trusted-peers
+     file is a JSON list of base64-encoded Ed25519 public keys. Generate
+     keys with `meshweaver.security.generate_signing_key()` and encode
+     public keys with `public_key_to_text()`. Configure both options
+     together; omit both to retain legacy unsigned-task mode.
+   - Signed requests include the public key, timestamp, random nonce,
+     and Ed25519 signature over the request payload and those fields.
+     The receiver checks the allowlist, signature, timestamp, and nonce
+     before verifying the SHA-256 digest and unpickling. Configure
+     `replay_window` in seconds to change the default 60-second window.
    - The receiver verifies the hash, unpickles the payload, and
      runs the function. Async functions are awaited; blocking
      functions run in an executor. The result or remote error is
@@ -148,8 +168,10 @@ propagated peers, and prints CPU/RAM resource records.
    ping, peer-discovery, and gossip datagrams with HMAC-SHA256. A node
    configured with a key drops unsigned or incorrectly signed packets.
 
-If these options are omitted, task TCP and UDP remain in legacy
-insecure mode and the node logs a warning for each disabled channel.
+If the signing key and trusted-peers file are both omitted, signed
+requests remain disabled for compatibility. If these options and the
+TLS and UDP authentication options are omitted, the node logs a warning
+for each disabled security channel.
 
 Tasks use TCP because pickled functions can exceed the size of a
 UDP datagram.
@@ -210,6 +232,19 @@ node.gossip.get_all_resources()
 node.gossip.get_resource(peer_node_id)
 ```
 
+## Live topology dashboard
+
+Run the three-node dashboard demo from the project root:
+
+```powershell
+python demo_dashboard.py
+```
+
+The dashboard refreshes once per second and displays known peer addresses,
+CPU and RAM readings, gossip age, and heartbeat status. It also shows the
+local node address and whether TLS, UDP HMAC, and task signing are enabled.
+Press Ctrl+C to stop the demo.
+
 ## Limitations
 
 - The DHT and gossip implementations are educational and not
@@ -220,7 +255,8 @@ node.gossip.get_resource(peer_node_id)
 
 ## Security note
 
-Unpickling runs code. Only connect nodes you trust. SHA-256
-detects corruption; it does not authenticate senders.
+Unpickling runs code. Only connect nodes you trust. SHA-256 detects
+corruption; signatures authenticate task requests only when enabled.
 Configure mutual TLS and UDP HMAC authentication when operating across
-untrusted networks. Only use task execution with peers you trust.
+untrusted networks. Keep private signing keys secret and only allowlist
+peers you trust.
