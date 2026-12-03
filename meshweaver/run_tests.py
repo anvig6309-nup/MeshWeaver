@@ -813,6 +813,31 @@ class TestRouter(unittest.TestCase):
 
 
 class TestDashboard(unittest.TestCase):
+    def test_task_table_shows_latest_ten_event_rows(self):
+        dashboard = Dashboard(SimpleNamespace())
+        with patch("meshweaver.dashboard.time.monotonic", return_value=100.0):
+            for index in range(12):
+                dashboard._on_task_event(
+                    f"task-{index:02}",
+                    f"node-{index:02}-long-id",
+                    "done" if index == 11 else "running",
+                    index,
+                )
+        with patch("meshweaver.dashboard.time.monotonic", return_value=106.25):
+            table = dashboard.build_task_table()
+
+        rows = [
+            [column._cells[index] for column in table.columns]
+            for index in range(len(table.rows))
+        ]
+        self.assertEqual(len(rows), 10)
+        self.assertEqual(
+            [cell.plain if hasattr(cell, "plain") else cell for cell in rows[0]],
+            ["task-02", "node-02-long", "RUNNING", "2", "6.2s"],
+        )
+        self.assertEqual(rows[-1][2].plain, "DONE")
+        self.assertEqual(rows[-1][2].style, "bold green")
+
     def test_build_table_shows_local_peer_metrics_and_heartbeat_status(self):
         now = 100.0
         local_id = "local-node-id"
@@ -965,6 +990,32 @@ class TestDashboard(unittest.TestCase):
 
 
 class TestRemoteExecution(unittest.TestCase):
+    def test_task_listeners_receive_creation_and_state_changes(self):
+        async def main():
+            async with TaskNode(gossip_interval=3600) as node:
+                events = []
+                node.add_task_listener(lambda *event: events.append(event))
+                task = node.submit_task(lambda value: value + 1, 41)
+                self.assertEqual(await task, 42)
+
+                with self.assertRaises(ZeroDivisionError):
+                    await node.submit_task(lambda: 1 / 0)
+
+                first_task_events = [
+                    event for event in events if event[0] == task.task_id
+                ]
+                self.assertEqual(
+                    [event[2] for event in first_task_events],
+                    ["pending", "running", "done"],
+                )
+                self.assertIsNone(first_task_events[0][1])
+                self.assertTrue(
+                    all(event[1] == node.node_id for event in first_task_events[1:])
+                )
+                self.assertTrue(all(event[3] == 0 for event in first_task_events))
+                self.assertEqual(events[-1][2:], ("failed", 0))
+        run(main())
+
     def test_submit_task_local_fallback(self):
         async def main():
             async with TaskNode(gossip_interval=3600) as node:

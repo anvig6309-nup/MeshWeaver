@@ -6,6 +6,10 @@ from meshweaver import TaskNode
 from meshweaver.dashboard import Dashboard
 
 
+def fail_demo_task():
+    raise RuntimeError("intentional dashboard demo failure")
+
+
 async def main():
     async with TaskNode(gossip_interval=1.0) as a:
         async with TaskNode(
@@ -21,7 +25,19 @@ async def main():
                     node.node_id: (node.host, node.port)
                     for node in (b, c)
                 }
-                await Dashboard(a, peer_addresses=peer_addresses).run()
+                dashboard = Dashboard(a, peer_addresses=peer_addresses)
+                tasks = [
+                    a.submit_task(pow, 2, 8),
+                    a.submit_task(sum, [1, 2, 3]),
+                    a.submit_task(fail_demo_task),
+                ]
+                task_results = asyncio.gather(*tasks, return_exceptions=True)
+                try:
+                    await dashboard.run()
+                finally:
+                    if not task_results.done():
+                        task_results.cancel()
+                    await asyncio.gather(task_results, return_exceptions=True)
 
 
 if __name__ == "__main__":

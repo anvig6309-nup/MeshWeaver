@@ -190,6 +190,9 @@ class TaskNode(MeshNode):
         self._task_specs = {}
         self._assigned_tasks = {}
         self._heartbeat_failures = {}
+        self._task_listeners = []
+        self._task_assignments = {}
+        self._task_retries = {}
 
     async def start(self):
         if self._server is not None:
@@ -297,7 +300,12 @@ class TaskNode(MeshNode):
         for task_id in self._assigned_tasks.get(peer_id, ()):
             spec = self._task_specs.get(task_id)
             if spec is not None:
-                self.task_states[task_id] = "failed"
+                self._set_task_state(
+                    task_id,
+                    "failed",
+                    peer_id,
+                    self._task_retries.get(task_id, 0),
+                )
                 spec["peer_dead"].set()
 
     # ---------- receiving side ----------
@@ -383,10 +391,51 @@ class TaskNode(MeshNode):
         self._seen_task_nonces[nonce_key] = timestamp
 
     # ---------- sending side ----------
+    def add_task_listener(self, listener):
+        """Register a callback called with task ID, assigned node, state, retries."""
+        if not callable(listener):
+            raise TypeError("task listener must be callable")
+        self._task_listeners.append(listener)
+        return listener
+
+    def remove_task_listener(self, listener):
+        """Unregister a previously added task listener."""
+        self._task_listeners.remove(listener)
+
+    def _set_task_state(self, task_id, state, assigned_node=None, retries=None):
+        changed = (
+            task_id not in self.task_states
+            or self.task_states[task_id] != state
+            or (
+                assigned_node is not None
+                and self._task_assignments.get(task_id) != assigned_node
+            )
+            or (
+                retries is not None
+                and self._task_retries.get(task_id) != retries
+            )
+        )
+        if assigned_node is not None:
+            self._task_assignments[task_id] = assigned_node
+        if retries is not None:
+            self._task_retries[task_id] = retries
+        self.task_states[task_id] = state
+        if not changed:
+            return
+        assigned_node = self._task_assignments.get(task_id)
+        retries = self._task_retries.get(task_id, 0)
+        for listener in tuple(self._task_listeners):
+            try:
+                listener(task_id, assigned_node, state, retries)
+            except Exception:
+                logger.exception("Task event listener failed for %s", task_id)
+
     def submit_task(self, func, *args, **kwargs):
         """Submit func(*args, **kwargs) and return an awaitable task result."""
         task_id = uuid.uuid4().hex
-        self.task_states[task_id] = "pending"
+        self._task_assignments[task_id] = None
+        self._task_retries[task_id] = 0
+        self._set_task_state(task_id, "pending")
         self._task_specs[task_id] = {
             "func": func,
             "args": args,
@@ -399,10 +448,10 @@ class TaskNode(MeshNode):
         return task
 
     async def _execute_task(self, task_id, func, args, kwargs):
+        retries = 0
         try:
             payload, digest = serialize_task(func, *args, **kwargs)
             attempted_peers = set()
-            retries = 0
             while True:
                 peer_id = select_best_node(self.gossip, exclude=attempted_peers)
                 peer = self.peer_table.peers.get(peer_id) if peer_id is not None else None
@@ -411,16 +460,20 @@ class TaskNode(MeshNode):
 
                 if peer is None:
                     if not attempted_peers:
-                        self.task_states[task_id] = "running"
+                        self._set_task_state(
+                            task_id, "running", self.node_id, retries
+                        )
                         result = await self._run_local(func, args, kwargs)
-                        self.task_states[task_id] = "done"
+                        self._set_task_state(
+                            task_id, "done", self.node_id, retries
+                        )
                         return result
                     raise TaskRetryError(
                         f"Task {task_id} failed: no other live peer is available "
                         f"after {retries} retries"
                     )
 
-                self.task_states[task_id] = "running"
+                self._set_task_state(task_id, "running", peer_id, retries)
                 dead_event = asyncio.Event()
                 spec = self._task_specs[task_id]
                 spec["peer_id"] = peer_id
@@ -435,12 +488,12 @@ class TaskNode(MeshNode):
                         digest,
                         dead_event,
                     )
-                    self.task_states[task_id] = "done"
+                    self._set_task_state(task_id, "done", peer_id, retries)
                     return result
                 except _PeerUnavailable as exc:
-                    self.task_states[task_id] = "failed"
                     attempted_peers.add(peer_id)
                     retries += 1
+                    self._set_task_state(task_id, "failed", peer_id, retries)
                     if retries > self.max_task_retries:
                         raise TaskRetryError(
                             f"Task {task_id} failed: peer {peer_id} became "
@@ -449,10 +502,20 @@ class TaskNode(MeshNode):
                 finally:
                     self._unassign_task(task_id, peer_id)
         except asyncio.CancelledError:
-            self.task_states[task_id] = "failed"
+            self._set_task_state(
+                task_id,
+                "failed",
+                self._task_assignments.get(task_id),
+                retries,
+            )
             raise
         except Exception:
-            self.task_states[task_id] = "failed"
+            self._set_task_state(
+                task_id,
+                "failed",
+                self._task_assignments.get(task_id),
+                retries,
+            )
             raise
         finally:
             self._task_specs.pop(task_id, None)

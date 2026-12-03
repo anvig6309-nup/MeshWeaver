@@ -1,6 +1,7 @@
 """Live terminal dashboard for MeshWeaver peer topology."""
 
 import asyncio
+from collections import OrderedDict
 import time
 
 from rich import box
@@ -12,11 +13,26 @@ from rich.text import Text
 
 
 class Dashboard:
-    """Render a node's known peers and resource gossip in a live table."""
+    """Render a node's known peers, resource gossip, and recent tasks."""
 
     def __init__(self, node, peer_addresses=None):
         self.node = node
         self.peer_addresses = dict(peer_addresses or {})
+        self._tasks = OrderedDict()
+        add_listener = getattr(node, "add_task_listener", None)
+        if callable(add_listener):
+            add_listener(self._on_task_event)
+
+    def _on_task_event(self, task_id, assigned_node, state, retries):
+        task = self._tasks.get(task_id)
+        if task is None:
+            task = {"started_at": time.monotonic()}
+            self._tasks[task_id] = task
+        task.update(
+            assigned_node=assigned_node,
+            state=state,
+            retries=retries,
+        )
 
     @staticmethod
     def _address(host, port):
@@ -113,6 +129,39 @@ class Dashboard:
             )
         return table
 
+    def build_task_table(self, now=None):
+        now = time.monotonic() if now is None else now
+        table = Table(
+            title="Recent tasks",
+            box=box.SIMPLE_HEAVY,
+            header_style="bold cyan",
+            show_lines=False,
+        )
+        table.add_column("Task ID")
+        table.add_column("Assigned node")
+        table.add_column("State", justify="center")
+        table.add_column("Retries", justify="right")
+        table.add_column("Elapsed", justify="right")
+
+        styles = {
+            "pending": "bold yellow",
+            "running": "bold cyan",
+            "done": "bold green",
+            "failed": "bold red",
+        }
+        for task_id, task in list(self._tasks.items())[-10:]:
+            assigned_node = task["assigned_node"]
+            state = task["state"]
+            elapsed = max(0.0, now - task["started_at"])
+            table.add_row(
+                task_id[:12],
+                assigned_node[:12] if assigned_node else "-",
+                Text(state.upper(), style=styles[state]),
+                str(task["retries"]),
+                f"{elapsed:.1f}s",
+            )
+        return table
+
     @staticmethod
     def _percentage(record, field):
         if record is None:
@@ -127,7 +176,11 @@ class Dashboard:
         return f"{max(0.0, now - record.timestamp):.1f}s"
 
     def render(self):
-        return Group(self.build_header(), self.build_table())
+        return Group(
+            self.build_header(),
+            self.build_table(),
+            self.build_task_table(),
+        )
 
     async def run(self):
         """Display and refresh the dashboard once per second until cancelled."""
