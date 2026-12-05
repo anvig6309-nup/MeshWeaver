@@ -1,6 +1,8 @@
 """Week 1 tests. Run from the project root:  python -m meshweaver.run_tests"""
 
 import asyncio
+from contextlib import redirect_stdout
+import io
 import json
 import os
 from pathlib import Path
@@ -26,6 +28,7 @@ from meshweaver import (
     generate_node_id,
     xor_distance,
 )
+from meshweaver.__main__ import build_parser
 from meshweaver.gossip import ResourceRecord
 from meshweaver.dashboard import Dashboard
 from meshweaver.router import select_best_node
@@ -48,6 +51,24 @@ from meshweaver.task_node import (
 
 def run(coro):
     return asyncio.run(coro)
+
+
+class TestCommandLine(unittest.TestCase):
+    def test_dashboard_command_parses_without_starting_a_node(self):
+        args = build_parser().parse_args(["dashboard", "--port", "9301"])
+
+        self.assertEqual(args.command, "dashboard")
+        self.assertEqual(args.port, 9301)
+        self.assertIsNone(args.bootstrap)
+
+    def test_version_option_prints_version_without_starting_a_node(self):
+        output = io.StringIO()
+        with redirect_stdout(output):
+            with self.assertRaises(SystemExit) as exc:
+                build_parser().parse_args(["--version"])
+
+        self.assertEqual(exc.exception.code, 0)
+        self.assertEqual(output.getvalue().strip(), "meshweaver 0.1.0")
 
 
 class TestMesh(unittest.TestCase):

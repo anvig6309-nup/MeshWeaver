@@ -3,8 +3,27 @@
 import argparse
 import asyncio
 
+from . import __version__
 from .dashboard import Dashboard
 from .task_node import TaskNode
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(prog="meshweaver")
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"%(prog)s {__version__}",
+    )
+    commands = parser.add_subparsers(dest="command", required=True)
+    dashboard = commands.add_parser("dashboard", help="show the live mesh dashboard")
+    dashboard.add_argument("--port", type=int, default=9301)
+    dashboard.add_argument(
+        "--bootstrap",
+        type=_parse_bootstrap,
+        help="join a mesh through a host:port address",
+    )
+    return parser
 
 
 def _parse_bootstrap(value):
@@ -34,16 +53,7 @@ async def _run_dashboard(args):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(prog="python -m meshweaver")
-    commands = parser.add_subparsers(dest="command", required=True)
-    dashboard = commands.add_parser("dashboard", help="show the live mesh dashboard")
-    dashboard.add_argument("--port", type=int, default=9301)
-    dashboard.add_argument(
-        "--bootstrap",
-        type=_parse_bootstrap,
-        help="join a mesh through a host:port address",
-    )
-    args = parser.parse_args(argv)
+    args = build_parser().parse_args(argv)
     try:
         asyncio.run(_run_dashboard(args))
     except KeyboardInterrupt:
