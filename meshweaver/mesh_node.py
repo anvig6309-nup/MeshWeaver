@@ -6,12 +6,17 @@ Messages are small JSON datagrams:
 """
 
 import asyncio
+import hashlib
+import hmac
 import json
+import logging
 import time
 import uuid
 
 from .dht import PeerTable, generate_node_id
 from .gossip import GossipEngine
+
+logger = logging.getLogger(__name__)
 
 
 class _MeshProtocol(asyncio.DatagramProtocol):
@@ -47,10 +52,23 @@ class MeshNode:
         refresh_interval=30.0,
         max_peers=256,
         peer_timeout=1.0,
+        udp_hmac_key=None,
     ):
+        if isinstance(udp_hmac_key, str):
+            udp_hmac_key = udp_hmac_key.encode("utf-8")
+        elif udp_hmac_key is not None and not isinstance(udp_hmac_key, bytes):
+            raise TypeError("udp_hmac_key must be bytes or a string")
+        if udp_hmac_key == b"":
+            raise ValueError("udp_hmac_key cannot be empty")
         self.host = host
         self.port = port
         self.node_id = node_id or generate_node_id()
+        self._udp_hmac_key = udp_hmac_key
+        if self._udp_hmac_key is None:
+            logger.warning(
+                "UDP packet authentication is disabled; configure udp_hmac_key "
+                "to authenticate gossip, DHT, and ping messages"
+            )
         self.peers = {}  # node_id -> (host, port) learned from PING/PONG
         self.peer_table = PeerTable(self.node_id, max_peers=max_peers)
         self.bootstrap_nodes = list(bootstrap_nodes or [])
@@ -120,7 +138,15 @@ class MeshNode:
     def _send(self, msg, addr):
         if self._transport is not None:
             try:
-                raw = json.dumps(msg).encode("utf-8")
+                outgoing = dict(msg)
+                if self._udp_hmac_key is not None:
+                    canonical = json.dumps(
+                        outgoing, sort_keys=True, separators=(",", ":")
+                    ).encode("utf-8")
+                    outgoing["hmac"] = hmac.new(
+                        self._udp_hmac_key, canonical, hashlib.sha256
+                    ).hexdigest()
+                raw = json.dumps(outgoing).encode("utf-8")
                 if len(raw) <= 64 * 1024:
                     self._transport.sendto(raw, addr)
             except (TypeError, ValueError):
@@ -230,6 +256,20 @@ class MeshNode:
             if len(data) > 64 * 1024:
                 return
             msg = json.loads(data.decode("utf-8"))
+            if not isinstance(msg, dict):
+                return
+            if self._udp_hmac_key is not None:
+                signature = msg.pop("hmac", None)
+                if not isinstance(signature, str):
+                    return
+                canonical = json.dumps(
+                    msg, sort_keys=True, separators=(",", ":")
+                ).encode("utf-8")
+                expected = hmac.new(
+                    self._udp_hmac_key, canonical, hashlib.sha256
+                ).hexdigest()
+                if not hmac.compare_digest(signature, expected):
+                    return
             mtype = msg["type"]
         except (TypeError, ValueError, KeyError, UnicodeDecodeError):
             return  # ignore garbage packets
