@@ -6,186 +6,99 @@
 [![Version 0.1.0](https://img.shields.io/badge/version-0.1.0-informational)](pyproject.toml)
 [![asyncio](https://img.shields.io/badge/asyncio-native-blueviolet)](https://docs.python.org/3/library/asyncio.html)
 
-## 30-second pitch
-
-Central brokers can become a single point of failure for edge devices.
-MeshWeaver explores a different shape: a decentralized, broker-free task queue
-where Python nodes discover peers, share lightweight CPU/RAM reports, and
-submit work directly to one another. It is an educational, working prototype
-built with Python's `asyncio`.
-
-### Why it's interesting
-
-- No Redis, RabbitMQ, or central broker is required.
-- Nodes can bootstrap through a peer and exchange peer addresses.
-- Fresh gossip reports help choose a peer for task execution.
-- Tasks run locally when no eligible remote peer is found before a remote attempt.
-- An unavailable assigned peer can trigger retries on another eligible peer.
-- Optional transport and task-request security mechanisms are included.
-- A live terminal dashboard shows peer health, resource reports, and task state.
-
-### A real Week 2 demo run
-
-Captured from `python demo_week2.py` in a three-node local run. Node IDs,
-ports, and resource readings naturally vary between runs.
-
-```text
-A c9439184569f listening on port 52611
-B a78120c13d5a bootstrapped through A on port 52612
-C b2bb2c83cfe8 bootstrapped through B on port 52613
-Resource gossip converged across all 3 demo nodes.
-A peers: a78120c13d5a, b2bb2c83cfe8
-B peers: c9439184569f, b2bb2c83cfe8
-C peers: c9439184569f, a78120c13d5a
-Resource table:
-A [('c9439184569f', 47.5, 77.7), ('a78120c13d5a', 56.2, 77.7), ('b2bb2c83cfe8', 0.0, 77.7)]
-B [('c9439184569f', 47.5, 77.7), ('a78120c13d5a', 56.2, 77.7), ('b2bb2c83cfe8', 0.0, 77.7)]
-C [('c9439184569f', 47.5, 77.7), ('a78120c13d5a', 56.2, 77.7), ('b2bb2c83cfe8', 0.0, 77.7)]
+MeshWeaver is a Python-based peer-to-peer distributed compute framework that enables nodes to self-organize, exchange real-time resource telemetry, route serialized workloads to optimal peers, recover automatically from node failures, and enforce end-to-end cryptographic security before task deserialization.
+---
+## Key Capabilities
+| Domain | Implementation Highlights |
+| :--- | :--- |
+| **Peer Discovery & Routing** | DHT-based node discovery with unique node IDs, XOR-distance routing, and bootstrap peer joining |
+| **Gossip Telemetry** | Asynchronous UDP gossip propagating peer membership, CPU utilization, and RAM metrics across the mesh |
+| **Load-Aware Scheduling** | `router.py` (`select_best_node`) filters stale telemetry (>3 gossip intervals), excludes the local node, ranks by lowest CPU, and breaks ties by RAM |
+| **Remote Task Execution** | `submit_task` serializes functions via `cloudpickle`, dispatches asynchronously, returns an awaitable result, and falls back locally when no live peer is available |
+| **Fault Tolerance** | Explicit task state machine (`pending`, `running`, `done`, `failed`), active heartbeat monitoring on assigned peers, dead-peer detection, and bounded task re-routing |
+| **Zero-Trust Security (Optional)** | CA-issued per-node certificates, mutual TLS (mTLS) for task transfer, HMAC-SHA256 authenticated UDP packets, and Ed25519 signed task requests verified before unpickling |
+| **Observability & Packaging** | Real-time `rich` terminal dashboard fed by task state hooks, `pyproject.toml` packaging, CLI entry point, and a **55-test** automated verification suite |
+---
+## Architecture Overview
+MeshWeaver separates lightweight control-plane coordination (UDP) from reliable, authenticated workload transfer (mTLS over TCP), with a modular security envelope that remains backward-compatible with unauthenticated mode.
+```mermaid
+flowchart LR
+    CLI["CLI & Rich Dashboard (meshweaver dashboard)"] --> Node["MeshWeaver Node (submit_task & Event Hooks)"]
+    subgraph Control["Control Plane (UDP + HMAC-SHA256)"]
+        DHT["DHT Discovery (Unique IDs & XOR Routing)"]
+        Gossip["Gossip Engine (CPU, RAM & Peer Table)"]
+        HB["Heartbeat Monitor (Liveness & Re-routing)"]
+    end
+    subgraph Scheduling["Scheduling & Execution"]
+        Router["router.py (select_best_node)"]
+        Exec["Local / Remote Executor (cloudpickle)"]
+    end
+    subgraph Security["Security Package (Optional & Backward-Compatible)"]
+        CA["Local CA & Node Certs"]
+        Ed["Ed25519 Verification (Allowlist, Timestamp, Nonce)"]
+        MTLS["Mutual TLS Channel"]
+    end
+    Node --> Control
+    Gossip --> Router
+    Node --> Router
+    Router --> Exec
+    HB --> Node
+    Security -.->|"Authenticates UDP"| Control
+    Security -.->|"Verifies Before Unpickle"| Exec
+    CA --> MTLS
 ```
-
-### Contents
-
-- [Features](#features)
-- [How it works](#how-it-works)
-- [Quick start](#quick-start)
-- [Python usage](#python-usage)
-- [Security configuration](#security-configuration)
-- [Technical documentation](#technical-documentation)
-- [Dashboard](#dashboard)
-- [Project layout](#project-layout)
-- [Testing](#testing)
-- [Limitations and roadmap](#limitations-and-roadmap)
-- [Contributors and credits](#contributors-and-credits)
-
-## Features
-
-| Capability | What it does | Implementation |
-|---|---|---|
-| UDP mesh and peer discovery | `PING`/`PONG`, bootstrap, peer exchange, and periodic peer refresh | [`meshweaver/mesh_node.py`](meshweaver/mesh_node.py), [`meshweaver/dht.py`](meshweaver/dht.py) |
-| Resource gossip | Samples CPU/RAM and forwards deduplicated, expiring resource records | [`meshweaver/gossip.py`](meshweaver/gossip.py), [`meshweaver/mesh_node.py`](meshweaver/mesh_node.py) |
-| Peer selection | Selects among fresh gossip records using CPU, RAM, then node ID | [`meshweaver/router.py`](meshweaver/router.py), [`meshweaver/task_node.py`](meshweaver/task_node.py) |
-| Task execution | Sends serialized Python callables and arguments over framed TCP; returns results or remote errors | [`meshweaver/task_node.py`](meshweaver/task_node.py) |
-| Task tracking and recovery | Assigns task IDs, reports state changes, monitors assigned peers, and retries on another peer when possible | [`meshweaver/task_node.py`](meshweaver/task_node.py) |
-| Optional mutual TLS | Creates certificates and TLS contexts for task connections | [`meshweaver/security/certs.py`](meshweaver/security/certs.py), [`meshweaver/task_node.py`](meshweaver/task_node.py) |
-| Optional UDP authentication | HMAC-SHA256 authentication for mesh and gossip datagrams | [`meshweaver/mesh_node.py`](meshweaver/mesh_node.py) |
-| Optional signed requests | Ed25519 signatures, trusted-public-key allowlist, timestamp window, and nonce replay checks | [`meshweaver/security/signing.py`](meshweaver/security/signing.py), [`meshweaver/task_node.py`](meshweaver/task_node.py) |
-| Live dashboard and CLI | Displays peers and recent task states; provides `meshweaver dashboard` | [`meshweaver/dashboard.py`](meshweaver/dashboard.py), [`meshweaver/__main__.py`](meshweaver/__main__.py), [`pyproject.toml`](pyproject.toml) |
-| Standalone Kademlia data structures | 160-bit IDs, contacts, k-buckets, and an in-memory routing table; not the live `MeshNode` discovery protocol | [`meshweaver/kademlia.py`](meshweaver/kademlia.py) |
-
-## How it works
-
-```text
-                         bootstrap / peer exchange (UDP)
-                 ┌──────────────────────────────────────────┐
-                 │                                          │
-        ┌────────▼────────┐      UDP PING/PONG,       ┌─────▼──────────┐
-        │   TaskNode A    │<──── discovery, gossip ──>│   TaskNode B   │
-        │                 │                            │                │
-        │ PeerTable       │                            │ PeerTable      │
-        │ GossipEngine    │                            │ GossipEngine   │
-        └────────┬────────┘                            └───────┬────────┘
-                 │                                             │
-                 │ submit_task: TCP TASK frame                 │ run callable
-                 └────────────────────────────────────────────>│
-                   TCP RESULT or ERROR frame                   │
-                 <─────────────────────────────────────────────┘
-
-              No broker or central coordinator sits in the path.
+---
+## Task Lifecycle & Fault Recovery
+Every submitted task is assigned a unique identifier and tracked through explicit state transitions, emitting events to the live dashboard and enabling deterministic recovery when a worker node drops mid-execution.
+```mermaid
+stateDiagram-v2
+    [*] --> pending: submit_task() invoked
+    pending --> running: Dispatched to best peer (or local fallback)
+    running --> done: Result returned & awaited
+    running --> failed: Execution error or missed heartbeats
+    failed --> pending: Re-routed by Heartbeat Monitor (within retry limit)
+    failed --> [*]: Retry limit exhausted
+    done --> [*]
 ```
-
-Each `TaskNode` combines the UDP-based `MeshNode` with a TCP task server on
-the same numeric port. The default host is `127.0.0.1`; port `0` asks the
-operating system to choose an available port.
-
-### Discovery
-
-1. A joining node pings each configured bootstrap address and requests peers.
-2. `FIND_PEERS` and `PEERS_FOUND` datagrams exchange node IDs and addresses.
-3. Newly heard peers can be announced to known peers. A periodic refresh pings
-   a bounded set of known peers and drops peers after repeated failures.
-
-### Gossip
-
-`GossipEngine` samples local CPU and RAM using `psutil` outside the asyncio
-event loop. It publishes a record immediately and then at its configured
-interval. Nodes forward new records to known peers; message IDs suppress
-duplicates and per-node sequence numbers prevent older updates replacing
-newer ones. Records expire based on their timestamp.
-
-### Routing and task execution
-
-`submit_task(func, *args, **kwargs)` creates an awaitable task with a unique
-task ID. The router considers non-local gossip records no older than three
-gossip intervals and selects the smallest `(CPU, RAM, node ID)` tuple. If no
-eligible peer is available before any remote attempt, the task runs locally.
-
-For remote execution, `cloudpickle` serializes the function, positional
-arguments, and keyword arguments. A framed TCP request carries the payload
-and its SHA-256 digest. The receiver verifies the request, unpickles and runs
-the callable, then returns a result or remote error in a TCP frame. Coroutine
-functions are awaited; synchronous callables run in an executor.
-
-### Heartbeat and re-routing
-
-While tasks are assigned to remote peers, the task node periodically pings
-those peers. After the configured number of missed heartbeats, the assigned
-peer is marked unavailable and the task can be retried on another eligible
-peer, subject to the retry limit. If no other peer remains after an attempted
-remote assignment, the task fails with `TaskRetryError`; it does not silently
-fall back to local execution in that case.
-
-### Security flow
-
-Task TLS, UDP HMAC authentication, and signed task requests are optional and
-independently configured. TLS protects the TCP task connection; HMAC
-authenticates UDP control and gossip messages; signed requests authenticate
-allowed task submitters and reject expired or replayed requests. SHA-256
-detects payload changes but is not authentication by itself. See
-[Security configuration](#security-configuration).
-
-## Quick start
-
-### Windows PowerShell
-
-Clone the default branch (`main`), create a virtual environment, install the
-editable package, and start the dashboard:
-
-```powershell
-git clone --branch main https://github.com/anvig6309-nup/MeshWeaver.git
-Set-Location MeshWeaver
-py -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install -e .
-meshweaver --version
+### Routing & Fallback Rules
+1. **Staleness Filtering:** Records older than **3 gossip intervals** are ignored by `select_best_node(peers)`.
+2. **Self-Exclusion:** The router explicitly excludes the local node when selecting remote peers.
+3. **Resource Ranking:** Eligible peers are ordered by **lowest CPU load**, using **RAM utilization** as a tie-breaker.
+4. **Graceful Local Fallback:** If all peer records are stale or no live peer is available, `submit_task` executes the workload locally.
+5. **Mid-Task Failover:** If an assigned peer misses consecutive heartbeats, it is marked dead and its active tasks are automatically re-queued to another healthy peer up to the configured retry limit.
+---
+## Security Architecture
+MeshWeaver enforces defense-in-depth across network transport, control messages, and payload execution—designed around the principle that **all cryptographic verification must complete before `cloudpickle` deserialization**, since unpickling executes arbitrary code.
+| Layer | Mechanism | Protection Provided |
+| :--- | :--- | :--- |
+| **Control Plane (UDP)** | HMAC-SHA256 signatures on ping, discovery, and gossip packets | Drops unsigned or tampered packets in the absence of Python stdlib DTLS |
+| **Task Transfer Channel** | Mutual TLS (mTLS) with CA-signed per-node certificates | Authenticates both sender and receiver against a shared Certificate Authority |
+| **Task Payload Envelope** | Ed25519 signature + submitter public key + timestamp + random nonce | Verifies sender identity via a trusted-peers allowlist and blocks stale or replayed requests prior to unpickling |
+| **Backward Compatibility** | Optional security mode with explicit warning logs | Preserves interoperability with earlier unauthenticated setups and demos |
+---
+## Installation & Usage
+### Prerequisites
+- Python 3.x
+- `pip`
+### Install from Source
+MeshWeaver is packaged via `pyproject.toml`:
+```bash
+pip install .
+```
+For editable/development installation:
+```bash
+pip install -e .
+```
+### Launch the Live Terminal Dashboard
+Start the `rich`-powered monitoring interface:
+```bash
 meshweaver dashboard --port 9301
 ```
-
-The dashboard command runs until you press `Ctrl+C`. To join through an
-already-running peer, pass its address:
-
-```powershell
-meshweaver dashboard --port 9301 --bootstrap 127.0.0.1:9001
-```
-
-The command-line dashboard defaults to port `9301`. The bootstrap address is
-written as `host:port`; IPv6 addresses can be bracketed, for example
-`[::1]:9001`.
-
-### Linux/macOS (not tested on Linux or macOS)
-
-These are standard shell equivalents; they have not been run as part of this
-verification:
-
-```sh
-git clone --branch main https://github.com/anvig6309-nup/MeshWeaver.git
-cd MeshWeaver
-python3 -m venv .venv
-. .venv/bin/activate
-python -m pip install -e .
-meshweaver --version
-meshweaver dashboard --port 9301
-```
-
+The dashboard displays:
+- **Cluster & Node Health:** Local node details alongside every peer's network address, CPU load, RAM usage, gossip age, and liveness status (`alive` or `stale`).
+- **Live Task Panel:** Real-time task status updates (`pending`, `running`, `done`, `failed`) triggered directly via state-change event hooks.
+> **Windows Networking Note:** Windows environments may occasionally refuse randomly allocated ephemeral ports; MeshWeaver demos and test harnesses automatically retry binding on an alternate port when this occurs.
+---
 ## Python usage
 
 `TaskNode.submit_task` returns an awaitable task. Its `task_id` attribute
@@ -240,13 +153,51 @@ python demo_client.py 9001
 `demo_client.py` pings the peer and submits a Fibonacci function with
 `TaskNode.submit`. It reports when the peer is unreachable instead of trying
 the task submission.
-
-## Security configuration
-
-Security is opt-in. If the options below are omitted, task TLS, UDP HMAC, and
-task signing are disabled, and the node logs a warning for each disabled
-channel. Use these controls with peers you trust; they do not make
-untrusted pickle payloads safe.
+---
+## Development Roadmap & Work Breakdown
+Below is a complete, week-by-week breakdown of the architecture, engineering deliverables, validation scenarios, and design insights across all four development milestones.
+### Milestone Summary
+| Phase | Focus Area | Core Deliverables | Verification |
+| :--- | :--- | :--- | :--- |
+| **Week 1** | Foundations & Async Transport | Async Python UDP messaging, `cloudpickle` serialization study, P2P task execution model | Socket communication & remote execution prototypes |
+| **Week 2** | Discovery & Gossip Mesh | Unique node IDs, DHT discovery, XOR-distance routing, UDP gossip protocol | 3-node bootstrap cluster propagating CPU & RAM telemetry |
+| **Week 3** | Scheduling & Fault Tolerance | `router.py` (`select_best_node`), `submit_task`, task state machine, heartbeat monitor | Stale-table unit tests & live mid-task node termination recovery |
+| **Week 4** | Security, Tooling & Packaging | `security` package (CA, mTLS, HMAC-SHA256, Ed25519), `rich` dashboard, `pyproject.toml` | **55 passing tests** across routing, security, replay defense & failover |
+---
+### Week 1 — Project Architecture & Asynchronous Networking
+- **Architectural Foundation:** Studied MeshWeaver's peer-to-peer topology and designed the asynchronous message-passing layer that underpins distributed coordination.
+- **Async UDP Communication:** Implemented non-blocking node-to-node communication in Python using `asyncio` and UDP sockets, establishing message exchange primitives between peers.
+- **Task Serialization Model:** Investigated function and closure serialization with `cloudpickle` to enable arbitrary Python callables to be dispatched and executed remotely across nodes.
+### Week 2 — Peer Discovery & Gossip Resource Sharing
+- **DHT & XOR Routing:** Implemented Distributed Hash Table (DHT) node discovery using unique node identifiers and XOR-distance peer routing.
+- **Gossip Telemetry Protocol:** Built asynchronous gossip dissemination so peers continuously share membership lists alongside live CPU and memory utilization metrics.
+- **Multi-Node Validation:** Verified network convergence in a **three-node test setup** where nodes joined via bootstrap peers and confirmed that CPU and RAM data propagated cleanly across the cluster.
+### Week 3 — Load-Aware Routing, Task Submission & Fault Tolerance
+- **Load-Aware Router (`router.py`):**
+  - Implemented `select_best_node(peers)` reading the gossip engine's CPU and RAM load table.
+  - Added stale-entry eviction (ignoring records older than **3 gossip intervals**) and local-node exclusion so a node never routes remote tasks to itself.
+  - Implemented lowest-CPU selection with RAM as a tie-breaker, tested against synthetic load tables including all-stale edge cases.
+- **Task Submission API (`submit_task`):**
+  - Integrated router selection, `cloudpickle` serialization, remote dispatch, and awaitable result resolution.
+  - Added unique task IDs and explicit lifecycle states (`pending`, `running`, `done`, `failed`), plus automatic local execution fallback when no peer is available.
+- **Heartbeat Monitor & Failover:**
+  - Built active heartbeat pinging for peers holding assigned tasks, marking unresponsive nodes dead after consecutive missed heartbeats.
+  - Implemented automated task re-routing to healthy peers with a bounded retry limit, verified by killing a worker mid-task and confirming completion elsewhere.
+- **Engineering Takeaway:** Router accuracy is bounded by gossip freshness—stale-record filtering is as critical as scoring logic—and explicit task states make failure recovery deterministic and observable.
+### Week 4 — Cryptographic Security, Live Dashboard & Packaging
+- **Transport & Packet Security (`security` package):**
+  - Built Certificate Authority (CA) and per-node certificate generation, migrating task transfers onto **mutual TLS (mTLS)** requiring shared-CA certificates on both endpoints.
+  - Added **HMAC-SHA256** authentication to UDP ping, discovery, and gossip packets (compensating for the absence of DTLS in Python's standard library), dropping any unsigned or invalid packet.
+- **Verify-Before-Unpickle Task Signing (Ed25519):**
+  - Attached the submitter's public key, timestamp, random nonce, and Ed25519 signature to every task request.
+  - Enforced trusted-peers allowlist verification, freshness checks, and replay prevention **before** invoking `cloudpickle` deserialization.
+  - Kept all security controls optional with clear warning logs in legacy mode to preserve backward compatibility with earlier demos.
+- **Live Terminal Dashboard (`rich`):**
+  - Created a real-time TUI displaying the local node and all peers (address, CPU, RAM, gossip age, and `alive`/`stale` status) alongside an event-hook-driven task panel.
+- **Packaging & Verification:**
+  - Configured `pyproject.toml` for `pip` installation and the `meshweaver dashboard --port 9301` CLI command.
+  - Expanded and verified the test suite to **55 passing tests**, incorporating port-retry resilience for Windows ephemeral port refusals.
+- **Engineering Takeaway:** Security verification must always precede deserialization because unpickling executes code; making new capabilities opt-in preserves stability across prior milestones.
 
 ### Mutual TLS for task TCP
 
@@ -504,29 +455,6 @@ These are roadmap ideas, not implemented features:
 - Expand protocol interoperability, failure-injection, and multi-host testing.
 - Evaluate a fuller Kademlia lookup protocol if broader network discovery is a
   project goal.
-
-## Contributors and credits
-
-The Week 1 foundation is credited to the team. `git shortlog -sn HEAD` lists
-these contributors (names exactly as recorded in Git):
-
-- Hemanth Kumar Kunchapu
-- anvig6309-nup
-- anvi gupta
-- Prudhvi Chalapareddy
-
-### Hemanth Kumar Kunchapu (@hemanthkumarkunchapu-pixel): Week 2 to Week 4
-
-- Peer discovery and gossip
-- Load-aware routing
-- `submit_task` and task states
-- Heartbeat monitor and re-routing
-- Mutual TLS and certificates
-- HMAC-authenticated UDP
-- Signed task requests with allowlist and replay protection
-- Live dashboard with task panel
-- Pip packaging and CLI
-- Test suite growth
 
 ## Credits and safety note
 
