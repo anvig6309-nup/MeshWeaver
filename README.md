@@ -21,44 +21,49 @@ MeshWeaver is a Python-based peer-to-peer distributed compute framework that ena
 ---
 ## Architecture Overview
 MeshWeaver separates lightweight control-plane coordination (UDP) from reliable, authenticated workload transfer (mTLS over TCP), with a modular security envelope that remains backward-compatible with unauthenticated mode.
-```mermaid
-flowchart LR
-    CLI["CLI & Rich Dashboard (meshweaver dashboard)"] --> Node["MeshWeaver Node (submit_task & Event Hooks)"]
-    subgraph Control["Control Plane (UDP + HMAC-SHA256)"]
-        DHT["DHT Discovery (Unique IDs & XOR Routing)"]
-        Gossip["Gossip Engine (CPU, RAM & Peer Table)"]
-        HB["Heartbeat Monitor (Liveness & Re-routing)"]
-    end
-    subgraph Scheduling["Scheduling & Execution"]
-        Router["router.py (select_best_node)"]
-        Exec["Local / Remote Executor (cloudpickle)"]
-    end
-    subgraph Security["Security Package (Optional & Backward-Compatible)"]
-        CA["Local CA & Node Certs"]
-        Ed["Ed25519 Verification (Allowlist, Timestamp, Nonce)"]
-        MTLS["Mutual TLS Channel"]
-    end
-    Node --> Control
-    Gossip --> Router
-    Node --> Router
-    Router --> Exec
-    HB --> Node
-    Security -.->|"Authenticates UDP"| Control
-    Security -.->|"Verifies Before Unpickle"| Exec
-    CA --> MTLS
+```text
+┌────────────────────────────────────┐      ┌─────────────────────────────────────────┐
+│
+ 
+CLI & Rich Terminal Dashboard      │      │ Control Plane (UDP + HMAC-SHA256)│
+│ meshweaver dashboard --port 9301 │      │ -DHT Discovery (IDs & XOR Routing)│
+└─────────────────┬──────────────────┘    │ -Gossip Engine (CPU, RAM & Peer Table)│
+                  │                       │ - Heartbeat Monitor (Dead-Peer Checks)│
+                  ▼                       └────────────────────┬────────────────────┘
+┌────────────────────────────────────┐                           │
+│ MeshWeaver Node                    │◄──────────────────────────┤ Re-routes failed
+│ submit_task & State Event Hooks    ├──────────────────────────►│ Peer telemetry
+└─────────────────┬──────────────────┘                           │
+                  │                                              ▼
+                  |                         ┌─────────────────────────────────────────┐
+                  |                        │ Scheduling & Execution                  │
+                  └────────────────────────►│ - router.py: select_best_node(peers)    │
+                                            │ -Local / Remote Executor (cloudpickle)  │
+                                            └────────────────────▲────────────────────┘
+                                                                 │
+                                            ┌────────────────────┴────────────────────┐
+                                            │ Security Package (Optional Mode)        │
+                                            │ - Local CA & Per-Node mTLS Certificates │
+                                            │ - HMAC-SHA256 Authenticated UDP Packets │
+                                            │-Ed25519 Verify-Before-Unpickle          │
+                                            │   (Allowlist + Timestamp + Nonce)       │
+                                            └─────────────────────────────────────────┘
 ```
 ---
 ## Task Lifecycle & Fault Recovery
 Every submitted task is assigned a unique identifier and tracked through explicit state transitions, emitting events to the live dashboard and enabling deterministic recovery when a worker node drops mid-execution.
-```mermaid
-stateDiagram-v2
-    [*] --> pending: submit_task() invoked
-    pending --> running: Dispatched to best peer (or local fallback)
-    running --> done: Result returned & awaited
-    running --> failed: Execution error or missed heartbeats
-    failed --> pending: Re-routed by Heartbeat Monitor (within retry limit)
-    failed --> [*]: Retry limit exhausted
-    done --> [*]
+```text
+  submit_task       ┌───────────┐    ┌───────────┐    ┌───────────┐
+ ──────────────────►│  pending  ├───►│  running  ├───►│   done    │
+                    └─────▲─────┘    └─────┬─────┘    └───────────┘
+                          │                │
+                          │                │error or missed heartbeats
+                          │                ▼
+                          │          ┌───────────┐retry limit exhausted
+                          └──────────┤  failed   ├──────────────────────────► [terminal]
+                    re-route         └───────────┘
+               (within retry limit)
+
 ```
 ### Routing & Fallback Rules
 1. **Staleness Filtering:** Records older than **3 gossip intervals** are ignored by `select_best_node(peers)`.
