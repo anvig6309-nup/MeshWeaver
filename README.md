@@ -461,6 +461,25 @@ These are roadmap ideas, not implemented features:
 - Evaluate a fuller Kademlia lookup protocol if broader network discovery is a
   project goal.
 
+## Contributors and credits
+
+- **Week 1 foundation** (UDP mesh node, ping, cloudpickle task execution,
+  SHA-256 integrity check): `anvig6309-nup`, `anvi gupta`
+
+### Hemanth Kumar Kunchapu (@hemanthkumarkunchapu-pixel): Week 2 to Week 4
+
+- peer discovery and gossip
+- load-aware routing
+- `submit_task` and task states
+- heartbeat monitor and re-routing
+- mutual TLS and certificates
+- HMAC-authenticated UDP
+- signed task requests with allowlist and replay protection
+- live dashboard with task panel
+- pip packaging and CLI
+- test suite growth
+- README and documentation
+
 ## Credits and safety note
 
 MeshWeaver uses `asyncio` for networking and task coordination, `cloudpickle`
