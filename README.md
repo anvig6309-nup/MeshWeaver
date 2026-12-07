@@ -507,26 +507,22 @@ These are roadmap ideas, not implemented features:
 
 ## Contributors and credits
 
-The Week 1 foundation is credited to the team. `git shortlog -sn HEAD` lists
-these contributors (names exactly as recorded in Git):
-
-- Hemanth Kumar Kunchapu
-- anvig6309-nup
-- anvi gupta
-- Prudhvi Chalapareddy
+- **Week 1 foundation** (UDP mesh node, ping, cloudpickle task execution,
+  SHA-256 integrity check): `anvig6309-nup`, `anvi gupta`
 
 ### Hemanth Kumar Kunchapu (@hemanthkumarkunchapu-pixel): Week 2 to Week 4
 
-- Peer discovery and gossip
-- Load-aware routing
+- peer discovery and gossip
+- load-aware routing
 - `submit_task` and task states
-- Heartbeat monitor and re-routing
-- Mutual TLS and certificates
+- heartbeat monitor and re-routing
+- mutual TLS and certificates
 - HMAC-authenticated UDP
-- Signed task requests with allowlist and replay protection
-- Live dashboard with task panel
-- Pip packaging and CLI
-- Test suite growth
+- signed task requests with allowlist and replay protection
+- live dashboard with task panel
+- pip packaging and CLI
+- test suite growth
+- README and documentation
 
 ## Credits and safety note
 
