@@ -464,7 +464,7 @@ These are roadmap ideas, not implemented features:
 ## Contributors and credits
 
 - **Week 1 foundation** (UDP mesh node, ping, cloudpickle task execution,
-  SHA-256 integrity check): `anvig6309-nup`, `anvi gupta`
+  SHA-256 integrity check): `anvi gupta (@anvig6309-nup)`
 
 ### Hemanth Kumar Kunchapu (@hemanthkumarkunchapu-pixel): Week 2 to Week 4
 
@@ -480,7 +480,7 @@ These are roadmap ideas, not implemented features:
 - test suite growth
 - README and documentation
 
-## Credits and safety note
+## Acknowledgements and safety note
 
 MeshWeaver uses `asyncio` for networking and task coordination, `cloudpickle`
 for callable serialization, `psutil` for resource sampling, `cryptography`
